@@ -60,7 +60,7 @@ HELP_TEXT = """claude-bot 命令：
 /memory               查看当前会话记忆
 /model [name|reset]   查看或切换当前会话模型
 
-直接发文本 = 执行任务；当前 chat 必须先绑定工作目录。"""
+直接发文本/富文本（含公式） = 执行任务；当前 chat 必须先绑定工作目录。"""
 
 PLACEHOLDER_VALUES = {"", "cli_xxx", "xxx", "your_app_id", "your_app_secret", "请填写"}
 PERMISSION_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
@@ -72,6 +72,81 @@ LOG_LEVELS = {
     "ERROR": logging.ERROR,
     "CRITICAL": logging.CRITICAL,
 }
+
+
+def _post_element_text(element) -> str:
+    if not isinstance(element, dict):
+        return ""
+    tag = element.get("tag")
+    if tag == "text":
+        return str(element.get("text") or "")
+    if tag == "a":
+        text = str(element.get("text") or "")
+        href = element.get("href")
+        if href and href not in text:
+            return f"{text} ({href})" if text else str(href)
+        return text
+    if tag == "at":
+        return str(element.get("text") or element.get("user_name") or "@用户")
+    if tag in {"code_block", "md"}:
+        return str(element.get("text") or element.get("content") or "")
+    if tag == "img":
+        return "[图片]"
+    if tag == "media":
+        return "[媒体]"
+    if tag == "emotion":
+        return "[表情]"
+    if tag == "hr":
+        return "\n---\n"
+    if tag == "file":
+        return "[文件]"
+    text = element.get("text") or element.get("content")
+    if isinstance(text, (str, int, float)):
+        return str(text)
+    return ""
+
+
+def extract_post_text(raw: str) -> str:
+    """把飞书 post 富文本内容拼成纯文本（公式/LaTeX 原样保留）。"""
+    try:
+        data = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    if "title" not in data and "content" not in data:
+        for key in ("zh_cn", "en_us", "ja_jp"):
+            if isinstance(data.get(key), dict):
+                data = data[key]
+                break
+        else:
+            for value in data.values():
+                if isinstance(value, dict) and (
+                        "title" in value or "content" in value):
+                    data = value
+                    break
+
+    parts: list[str] = []
+    title = data.get("title")
+    if isinstance(title, str) and title.strip():
+        parts.append(title.strip())
+
+    blocks = data.get("content")
+    if isinstance(blocks, list):
+        for line in blocks:
+            if not isinstance(line, list):
+                continue
+            line_parts = [
+                _post_element_text(element) for element in line
+            ]
+            line_text = "".join(part for part in line_parts if part)
+            if line_text:
+                parts.append(line_text)
+    elif isinstance(blocks, str) and blocks.strip():
+        parts.append(blocks.strip())
+
+    return "\n".join(parts).strip()
 
 
 class ConfigError(Exception):
@@ -1424,15 +1499,28 @@ class Bot:
         if msg.chat_type != "p2p" and not msg.mentions:
             return
 
-        if msg.message_type != "text":
-            self.sender.send(msg.chat_id, "目前只支持文本消息。")
-            return
-
-        try:
-            payload = json.loads(msg.content or "{}")
-            text = str(payload.get("text") or "")
-        except (ValueError, TypeError):
-            self.sender.send(msg.chat_id, "消息内容解析失败，请重发。")
+        if msg.message_type == "text":
+            try:
+                payload = json.loads(msg.content or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("content is not an object")
+                text = str(payload.get("text") or "")
+            except (ValueError, TypeError):
+                self.sender.send(msg.chat_id, "消息内容解析失败，请重发。")
+                return
+        elif msg.message_type == "post":
+            text = extract_post_text(msg.content or "")
+            if not text:
+                self.sender.send(msg.chat_id, "富文本内容解析失败或为空，请重发。")
+                return
+        else:
+            LOG.info("不支持的消息类型 msg=%s type=%s content_preview=%r",
+                     message_id, msg.message_type, (msg.content or "")[:200])
+            self.sender.send(
+                msg.chat_id,
+                f"目前只支持文本/富文本消息（当前类型：{msg.message_type}），"
+                "图片/文件暂不支持。",
+            )
             return
 
         text = MENTION_RE.sub("", text).strip()

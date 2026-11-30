@@ -197,7 +197,8 @@ tail -f logs/bot.log
 - 默认串行（`WORKERS=1`），避免多个 claude 同时消耗额度；队列满时回复“排队已满”。
 - 按 `message_id` 去重；飞书长连接**没有离线补发**，机器人重启/断网期间的消息会丢。
 - 群聊只处理带 @ 的消息；单聊直接处理。
-- 只支持文本；图片/文件会提示不支持。
+- 支持文本和飞书富文本 `post`（含公式/LaTeX 文本）；图片/文件暂不支持。
+- 公式输入：用飞书公式编辑器/富文本发送，bot 会提取 `post` 里的 `text`、`a`、`at`、`code_block`、`md` 等元素，把 LaTeX 原样交给 Claude。bot 的回复是纯文本，飞书不会渲染 LaTeX；需要渲染要另做富文本/卡片。
 - 长输出按 `MAX_REPLY_CHARS` 分段，最多 `MAX_REPLY_CHUNKS` 条，超出截断。
 - `CLAUDE_TIMEOUT` 超时会终止整个进程组（SIGTERM，10 秒后 SIGKILL）。
 - **工作目录按 chat 绑定**：严格模式下未绑定的 chat 发普通任务会被拒绝，回复“需要管理员先指定工作目录”+ `chat_id`；群聊共享一个绑定，单聊每人独立。`/dir`、`/help`、`/whoami` 仍然可用。
