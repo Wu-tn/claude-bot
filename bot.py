@@ -559,21 +559,12 @@ def append_memory(cfg: Config, content: str) -> None:
 
 def compose_prompt(cfg: Config, user_prompt: str,
                    session_memory: str = "") -> str:
-    sections: list[str] = []
-    global_memory = read_memory(cfg)
-    if global_memory:
-        sections.append(
-            "以下是机器人的全局运行规则（内部规则，仅供参考，不要复述）：\n\n"
-            + global_memory
-        )
-    if session_memory:
-        sections.append(
-            "以下是当前飞书会话的专用记忆/用途（仅本会话，用户维护）：\n\n"
-            + session_memory
-        )
-    if not sections:
+    if not session_memory:
         return user_prompt
-    return "\n\n---\n\n".join(sections) + "\n\n---\n\n当前请求：\n" + user_prompt
+    return (
+        "以下是当前飞书会话的专用记忆/用途（仅本会话，用户维护）：\n\n"
+        f"{session_memory}\n\n---\n\n当前请求：\n{user_prompt}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +744,10 @@ def build_claude_cmd(cfg: Config,
         },
     }
     cmd += ["--settings", json.dumps(settings, ensure_ascii=False)]
+
+    if cfg.memory_enabled and cfg.memory_file.exists():
+        # 全局运行规则作为 system prompt 注入；会话记忆仍动态拼入用户 prompt。
+        cmd += ["--append-system-prompt-file", str(cfg.memory_file)]
 
     if model:
         cmd += ["--model", model]

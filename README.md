@@ -148,8 +148,9 @@ tail -f logs/bot.log
 - **对话记忆**：按飞书 `chat_id` 保存 Claude `session_id`，后续消息自动 `--resume`，能记住这个会话之前聊过的内容。状态在 `run/sessions.json`（600，agent 不可读）。群聊共享一个会话；`WORKERS>1` 时同一个 chat 也会串行执行。
 - `/new`：清空当前飞书会话的 Claude session，下一条重新开始。
 - `/session`：显示当前 session ID，并给出手动恢复命令（`cd /data/tenan/agent-workspace && claude --resume <id>`）。
-- **会话记忆**：每个 chat 一份。`/remember <当前会话的用途/记忆>` 会先调用一次 AI 润色，再写入 `run/session-memory/<chat_id>.md`（600，agent 不可读）；只注入当前 chat，群聊成员共享。`/memory` 查看当前会话记忆。
-- **全局运行规则**：`run/MEMORY.md` 每次请求都会注入，但只用于 bot 内部规则；不通过 `/remember`/`/memory` 暴露，也不能用命令修改。管理员可直接编辑该文件。
+- **会话记忆**：每个 chat 一份。`/remember <当前会话的用途/记忆>` 会先调用一次 AI 润色，再写入 `run/session-memory/<chat_id>.md`（600，agent 不可读）；每条任务动态拼入该 chat 的用户 prompt，保证 `/remember` 更新立即生效。群聊成员共享。`/memory` 查看当前会话记忆。
+- **全局运行规则**：`run/MEMORY.md` 通过 `--append-system-prompt-file` 作为 **system prompt** 注入（静态规则，利于缓存）；不通过 `/remember`/`/memory` 暴露，也不能用命令修改。管理员可直接编辑该文件；已有 session 因 system prompt 快照机制，改动可能要用 `/new` 才生效。
+- 注意：在 `--restricted` 下 Claude Code **不会自动加载 CLAUDE.md**（实测），所以没有把 `/remember` 写成 CLAUDE.md；全局规则用 `--append-system-prompt-file`，会话记忆用动态注入。
 - `/model`：查看/切换当前 chat 的模型。`/model <name>` 设置，`/model reset` 恢复全局默认（`ANTHROPIC_MODEL`）；下一条消息生效，网关需支持该模型。
 - 续聊会重发历史上下文，token 消耗随会话变长而增加（Claude Code 会自动压缩）；`/new` 可重新开始。
 - 失效的 session 会自动回退为新会话，回复开头会提示“原会话已失效”。
