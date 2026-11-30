@@ -25,12 +25,17 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
 import lark_oapi as lark
-from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+from lark_oapi.api.im.v1 import (
+    CreateMessageRequest,
+    CreateMessageRequestBody,
+    PatchMessageRequest,
+    PatchMessageRequestBody,
+)
 from lark_oapi.core.exception import EventException
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -244,6 +249,8 @@ class Config:
     allowed_open_ids: frozenset[str]
     admin_open_ids: frozenset[str]
     p2p_admin_only: bool
+    stream_progress: bool
+    card_progress: bool
     require_chat_binding: bool
     static_bindings_file: Path
     dynamic_bindings_file: Path
@@ -290,6 +297,8 @@ class Config:
         allowed_open_ids = frozenset(_env_list("ALLOWED_OPEN_IDS"))
         admin_open_ids = frozenset(_env_list("ADMIN_OPEN_IDS"))
         p2p_admin_only = _env_bool("CLAUDE_P2P_ADMIN_ONLY", True)
+        stream_progress = _env_bool("CLAUDE_STREAM_PROGRESS", True)
+        card_progress = _env_bool("CLAUDE_CARD_PROGRESS", True)
         require_chat_binding = _env_bool("CLAUDE_REQUIRE_CHAT_BINDING", True)
 
         workdir = _resolve_path(_env("CLAUDE_WORKDIR", str(DEFAULT_WORKDIR)))
@@ -385,6 +394,8 @@ class Config:
             allowed_open_ids=allowed_open_ids,
             admin_open_ids=admin_open_ids,
             p2p_admin_only=p2p_admin_only,
+            stream_progress=stream_progress,
+            card_progress=card_progress,
             require_chat_binding=require_chat_binding,
             static_bindings_file=STATIC_BINDINGS_FILE,
             dynamic_bindings_file=DYNAMIC_BINDINGS_FILE,
@@ -475,6 +486,7 @@ class Task:
     sender_id: str
     prompt: str
     created_at: float
+    card_message_id: str | None = None
 
 
 class Dedup:
@@ -985,6 +997,61 @@ def split_text(text: str, limit: int, max_chunks: int) -> list[str]:
     return chunks
 
 
+def _format_duration(seconds: float) -> str:
+    total = int(max(0, seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _card_text(content: str) -> dict:
+    return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+
+
+def build_status_card(status: str, template: str, elapsed: float,
+                      current: str = "", recent: tuple[str, ...] = (),
+                      detail: str = "") -> dict:
+    elements = [
+        _card_text(f"**{status}**\n已耗时：{_format_duration(elapsed)}")
+    ]
+    if current:
+        elements.append(_card_text("**当前步骤**\n" + current[:200]))
+    if recent:
+        elements.append(_card_text(
+            "**最近轨迹**\n" + "\n".join(f"- {step[:160]}" for step in recent[-4:])
+        ))
+    if detail:
+        elements.append(_card_text("**结果预览**\n" + detail[:600]))
+    return {
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": "claude-bot"},
+            "template": template,
+        },
+        "elements": elements,
+    }
+
+
+def summarize_tool_use(name: str, data) -> str:
+    if not isinstance(data, dict):
+        return str(name)
+    if name == "Bash":
+        desc = data.get("description") or data.get("command") or ""
+    else:
+        desc = ""
+        for key in ("file_path", "path", "pattern", "query", "url"):
+            value = data.get(key)
+            if value:
+                desc = str(value)
+                break
+        if not desc:
+            desc = json.dumps(data, ensure_ascii=False)
+    desc = " ".join(str(desc).split())
+    return f"{name}: {desc[:120]}" if desc else str(name)
+
+
 class FeishuSender:
     def __init__(self, api: lark.Client, chunk_limit: int, max_chunks: int) -> None:
         self._api = api
@@ -1020,6 +1087,127 @@ class FeishuSender:
                     ok = False
         return ok
 
+    def create_card(self, chat_id: str, card: dict) -> str | None:
+        with self._lock:
+            body = (
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("interactive")
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            req = (
+                CreateMessageRequest.builder()
+                .receive_id_type("chat_id")
+                .request_body(body)
+                .build()
+            )
+            try:
+                resp = self._api.im.v1.message.create(req)
+            except Exception:
+                LOG.exception("发送卡片异常 chat=%s", chat_id)
+                return None
+            if not resp.success():
+                LOG.error("发送卡片失败 code=%s msg=%s chat=%s",
+                          resp.code, resp.msg, chat_id)
+                return None
+            data = resp.data
+            message_id = getattr(data, "message_id", None) if data else None
+            return str(message_id) if message_id else None
+
+    def patch_card(self, message_id: str, card: dict) -> bool:
+        with self._lock:
+            body = (
+                PatchMessageRequestBody.builder()
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            req = (
+                PatchMessageRequest.builder()
+                .message_id(message_id)
+                .request_body(body)
+                .build()
+            )
+            try:
+                resp = self._api.im.v1.message.patch(req)
+            except Exception:
+                LOG.exception("更新卡片异常 message_id=%s", message_id)
+                return False
+            if not resp.success():
+                LOG.error("更新卡片失败 code=%s msg=%s message_id=%s",
+                          resp.code, resp.msg, message_id)
+                return False
+            return True
+
+
+class ProgressReporter:
+    """把 stream-json 事件汇总成飞书卡片，并按间隔节流 patch。"""
+
+    def __init__(self, sender: FeishuSender, card_message_id: str | None,
+                 interval: float = 2.5) -> None:
+        self._sender = sender
+        self._card_id = card_message_id
+        self._interval = interval
+        self._started = time.monotonic()
+        self._last_update = 0.0
+        self._current = ""
+        self._recent: list[str] = []
+        self._steps = 0
+        self._disabled = not card_message_id
+
+    @property
+    def step_count(self) -> int:
+        return self._steps
+
+    def start(self) -> None:
+        self._patch("⏳ 正在处理中…", "blue", force=True)
+
+    def on_event(self, event: dict) -> None:
+        if self._disabled or event.get("type") != "assistant":
+            return
+        message = event.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, list):
+            return
+        changed = False
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            name = str(block.get("name") or "tool")
+            summary = summarize_tool_use(name, block.get("input"))
+            self._steps += 1
+            self._current = summary
+            self._recent.append(summary)
+            self._recent = self._recent[-4:]
+            changed = True
+        if changed:
+            self._patch("⏳ 正在处理中…", "blue")
+
+    def finish(self, status: str, detail: str = "") -> None:
+        template = "green" if status == "success" else "red"
+        label = {
+            "success": "✅ 已完成",
+            "timeout": "⏱️ 执行超时",
+            "error": "❌ 执行失败",
+        }.get(status, status)
+        if self._steps:
+            label += f" · {self._steps} 步"
+        self._patch(label, template, force=True, detail=detail)
+
+    def _patch(self, status: str, template: str, force: bool = False,
+               detail: str = "") -> None:
+        if self._disabled:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_update < self._interval:
+            return
+        card = build_status_card(
+            status, template, now - self._started,
+            current=self._current, recent=tuple(self._recent), detail=detail,
+        )
+        if self._sender.patch_card(self._card_id, card):
+            self._last_update = now
+
 
 # ---------------------------------------------------------------------------
 # Claude 子进程
@@ -1029,8 +1217,15 @@ def build_claude_cmd(cfg: Config,
                      resume_session_id: str | None = None,
                      model: str | None = None,
                      workspace: ChatWorkspace | None = None) -> list[str]:
-    output_format = "json" if cfg.session_memory else "text"
+    if cfg.stream_progress:
+        output_format = "stream-json"
+    elif cfg.session_memory:
+        output_format = "json"
+    else:
+        output_format = "text"
     cmd = [cfg.claude_bin, "-p", "--output-format", output_format]
+    if cfg.stream_progress:
+        cmd += ["--verbose"]
 
     tools = cfg.tools
     if workspace is not None and not workspace.allow_bash:
@@ -1289,11 +1484,186 @@ def _is_missing_session(text: str) -> bool:
     )
 
 
+def _run_claude_stream(cfg: Config, prompt: str,
+                       resume_session_id: str | None = None,
+                       model: str | None = None,
+                       session_memory: str = "",
+                       workspace: ChatWorkspace | None = None,
+                       progress: ProgressReporter | None = None) -> RunResult:
+    cmd = build_claude_cmd(cfg, resume_session_id, model, workspace)
+    effective_prompt = compose_prompt(cfg, prompt, session_memory)
+    child_env = _child_env()
+    if workspace is not None:
+        child_env["CLAUDE_BOT_ALLOWED_DIRS"] = os.pathsep.join(
+            str(p) for p in (workspace.workdir, *workspace.add_dirs)
+        )
+        child_env["CLAUDE_BOT_READ_DIRS"] = os.pathsep.join(
+            str(p) for p in workspace.read_dirs
+        )
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace.workdir if workspace is not None else cfg.workdir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+            env=child_env,
+        )
+    except FileNotFoundError:
+        return RunResult(
+            f"找不到 claude 可执行文件：{cfg.claude_bin}", None, False, 0.0, None
+        )
+
+    stderr_lines: deque[str] = deque(maxlen=200)
+
+    def drain_stderr() -> None:
+        try:
+            for line in proc.stderr:
+                stderr_lines.append(line)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(
+        target=drain_stderr, name="claude-stderr", daemon=True
+    )
+    stderr_thread.start()
+
+    timed_out = threading.Event()
+
+    def kill_group(sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def on_timeout() -> None:
+        timed_out.set()
+        kill_group(signal.SIGTERM)
+
+        def force_kill() -> None:
+            if proc.poll() is None:
+                kill_group(signal.SIGKILL)
+
+        timer = threading.Timer(10, force_kill)
+        timer.daemon = True
+        timer.start()
+
+    watchdog = threading.Timer(cfg.claude_timeout, on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(effective_prompt)
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+    except Exception:
+        LOG.exception("写入 claude stdin 失败")
+
+    assistant_texts: list[str] = []
+    result_text = ""
+    session_id: str | None = None
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if progress is not None:
+                    progress.on_event(event)
+                etype = event.get("type")
+                if etype == "system" and event.get("subtype") == "init":
+                    sid = event.get("session_id")
+                    if isinstance(sid, str) and sid:
+                        session_id = sid
+                elif etype == "assistant":
+                    message = event.get("message") or {}
+                    content = message.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if (isinstance(block, dict)
+                                    and block.get("type") == "text"):
+                                text = block.get("text") or ""
+                                if isinstance(text, str) and text.strip():
+                                    assistant_texts.append(text)
+                elif etype == "result":
+                    text = event.get("result")
+                    if isinstance(text, str):
+                        result_text = text
+                    sid = event.get("session_id")
+                    if isinstance(sid, str) and sid:
+                        session_id = sid
+    except Exception:
+        LOG.exception("读取 claude stream-json 失败")
+    finally:
+        watchdog.cancel()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            kill_group(signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        stderr_thread.join(timeout=5)
+
+    elapsed = time.monotonic() - started
+    err = "".join(stderr_lines).strip()
+    out = result_text.strip() if result_text else ""
+    if not out and assistant_texts:
+        out = assistant_texts[-1].strip()
+
+    if timed_out.is_set():
+        message = f"⏱️ 执行超时（>{cfg.claude_timeout}s），进程已终止。"
+        if out:
+            message += "\n\n超时前输出：\n" + out[-2000:]
+        return RunResult(message, None, True, elapsed, proc.returncode)
+
+    if (resume_session_id and proc.returncode != 0
+            and _is_missing_session(err + "\n" + out)):
+        LOG.warning("会话不存在，自动新开会话：%s", resume_session_id)
+        fallback = run_claude(
+            cfg, prompt, None, model=model,
+            session_memory=session_memory, workspace=workspace,
+            progress=progress,
+        )
+        fallback.resume_fallback = True
+        return fallback
+
+    if not out:
+        out = err or "(无输出)"
+    if proc.returncode != 0:
+        if err:
+            out += "\n\n[stderr]\n" + err[-2000:]
+        out += f"\n\n（退出码 {proc.returncode}）"
+
+    return RunResult(out, session_id, False, elapsed, proc.returncode)
+
+
 def run_claude(cfg: Config, prompt: str,
                resume_session_id: str | None = None,
                model: str | None = None,
                session_memory: str = "",
-               workspace: ChatWorkspace | None = None) -> RunResult:
+               workspace: ChatWorkspace | None = None,
+               progress: ProgressReporter | None = None) -> RunResult:
+    if cfg.stream_progress:
+        return _run_claude_stream(
+            cfg, prompt, resume_session_id, model,
+            session_memory, workspace, progress,
+        )
     cmd = build_claude_cmd(cfg, resume_session_id, model, workspace)
     effective_prompt = compose_prompt(cfg, prompt, session_memory)
     child_env = _child_env()
@@ -1348,6 +1718,7 @@ def run_claude(cfg: Config, prompt: str,
         fallback = run_claude(
             cfg, prompt, None, model=model,
             session_memory=session_memory, workspace=workspace,
+            progress=progress,
         )
         fallback.resume_fallback = True
         return fallback
@@ -1380,9 +1751,17 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
                  sessions: SessionStore, chat_locks: ChatLocks,
                  bindings: BindingStore) -> None:
     with chat_locks.get(task.chat_id):
+        reporter = None
+        if cfg.card_progress and task.card_message_id:
+            reporter = ProgressReporter(sender, task.card_message_id)
+            reporter.start()
+
         workspace = resolve_workspace(cfg, bindings, task.chat_id)
         if workspace is None:
-            sender.send(task.chat_id, _unbound_message(task.chat_id))
+            message = _unbound_message(task.chat_id)
+            if reporter is not None:
+                reporter.finish("error", message)
+            sender.send(task.chat_id, message)
             return
         resume_id = sessions.get(task.chat_id) if cfg.session_memory else None
         model = sessions.get_model(task.chat_id)
@@ -1392,24 +1771,39 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
                  task.message_id, task.sender_id, task.chat_id,
                  workspace.workdir, workspace.source, resume_id or "-",
                  model or "-", len(session_memory), len(task.prompt), task.prompt[:80])
-        result = run_claude(
-            cfg, task.prompt, resume_id,
-            model=model, session_memory=session_memory, workspace=workspace,
-        )
+        try:
+            result = run_claude(
+                cfg, task.prompt, resume_id,
+                model=model, session_memory=session_memory, workspace=workspace,
+                progress=reporter,
+            )
 
-        if result.resume_fallback:
-            sessions.clear(task.chat_id)
-        if cfg.session_memory and result.session_id and not result.timed_out:
-            sessions.set(task.chat_id, result.session_id)
+            if result.resume_fallback:
+                sessions.clear(task.chat_id)
+            if cfg.session_memory and result.session_id and not result.timed_out:
+                sessions.set(task.chat_id, result.session_id)
 
-        LOG.info("claude 结束 msg=%s elapsed=%.1fs timeout=%s rc=%s session=%s fallback=%s out_len=%d",
-                 task.message_id, result.elapsed, result.timed_out, result.returncode,
-                 result.session_id or "-", result.resume_fallback, len(result.output))
+            LOG.info("claude 结束 msg=%s elapsed=%.1fs timeout=%s rc=%s session=%s fallback=%s out_len=%d",
+                     task.message_id, result.elapsed, result.timed_out, result.returncode,
+                     result.session_id or "-", result.resume_fallback, len(result.output))
 
-        output = result.output
-        if result.resume_fallback:
-            output = "（原会话已失效，已自动开始新会话）\n\n" + output
-        sender.send(task.chat_id, output)
+            if result.timed_out:
+                status = "timeout"
+            elif result.returncode not in (0, None):
+                status = "error"
+            else:
+                status = "success"
+            if reporter is not None:
+                reporter.finish(status, result.output)
+
+            output = result.output
+            if result.resume_fallback:
+                output = "（原会话已失效，已自动开始新会话）\n\n" + output
+            sender.send(task.chat_id, output)
+        except Exception:
+            if reporter is not None:
+                reporter.finish("error", "处理任务时发生内部错误")
+            raise
 
 
 def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
@@ -1753,23 +2147,41 @@ class Bot:
             self.sender.send(msg.chat_id, _unbound_message(msg.chat_id))
             return
 
+        if self.tasks.full():
+            self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
+            return
+
+        card_message_id = None
+        if self.cfg.card_progress:
+            queue_card = build_status_card("⏳ 已收到，排队中…", "blue", 0.0)
+            card_message_id = self.sender.create_card(msg.chat_id, queue_card)
+
         task = Task(
             chat_id=msg.chat_id,
             message_id=message_id,
             sender_id=sender_id,
             prompt=text,
             created_at=time.time(),
+            card_message_id=card_message_id,
         )
         try:
             self.tasks.put_nowait(task)
         except queue.Full:
-            self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
+            if card_message_id:
+                self.sender.patch_card(
+                    card_message_id,
+                    build_status_card("❌ 队列已满", "red", 0.0,
+                                      detail="请稍后再试"),
+                )
+            else:
+                self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
             return
 
         LOG.info("收到消息 msg=%s sender=%s chat=%s chat_type=%s len=%d preview=%r",
                  message_id, sender_id, msg.chat_id, msg.chat_type,
                  len(text), text[:80])
-        self.sender.send(msg.chat_id, self.cfg.ack_text)
+        if card_message_id is None:
+            self.sender.send(msg.chat_id, self.cfg.ack_text)
 
     # -- /remember 异步润色 ------------------------------------------------
     def _handle_remember(self, chat_id: str, raw: str, lock: threading.Lock) -> None:
@@ -1882,6 +2294,8 @@ def print_check(cfg: Config) -> None:
     print(f"  用户白名单      : {allow_desc}")
     print(f"  管理员白名单    : {len(cfg.admin_open_ids)} 个")
     print(f"  私聊仅管理员    : {cfg.p2p_admin_only}")
+    print(f"  流式进度        : {cfg.stream_progress}")
+    print(f"  飞书状态卡片    : {cfg.card_progress}")
     print(f"  允许根目录      : {ALLOWED_ROOT}")
     print(f"  必须绑定目录    : {cfg.require_chat_binding}")
     bindings = BindingStore(cfg.static_bindings_file, cfg.dynamic_bindings_file)

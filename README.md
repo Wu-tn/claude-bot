@@ -67,11 +67,15 @@ FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 ALLOWED_OPEN_IDS=ou_xxx
 ADMIN_OPEN_IDS=ou_xxx
 CLAUDE_P2P_ADMIN_ONLY=true
+CLAUDE_STREAM_PROGRESS=true
+CLAUDE_CARD_PROGRESS=true
 CLAUDE_ADD_DIRS=
 ```
 
 - `ADMIN_OPEN_IDS` 里的人可以用 `/dir` 给当前 chat 绑定/解绑工作目录；白名单里其他人只能查看。
 - `CLAUDE_P2P_ADMIN_ONLY=true`：**私聊只允许管理员使用**；非管理员私聊只能发 `/whoami`（`/id` 同义），其他消息会被拒绝。群聊不受影响。
+- `CLAUDE_STREAM_PROGRESS=true`：claude 使用 `--output-format stream-json --verbose`，bot 实时解析工具调用进度。
+- `CLAUDE_CARD_PROGRESS=true`：用飞书交互卡片原位显示进度；创建失败会回退文本回执。
 - 工作目录必须在 `/data` 下，且不能是 `/data` 根目录或 `claude-bot` 自身目录。
 - 静态/动态绑定方式见 5.1。
 
@@ -193,7 +197,7 @@ tail -f logs/bot.log
 
 ## 6. 行为说明
 
-- 收到消息立即回执“收到，处理中…”，任务入队；worker 跑完 `claude -p` 后发送结果。
+- 收到消息先创建状态卡片（“已收到，排队中…”）；创建失败回退文本“收到，处理中…”。worker 跑完 `claude` 后更新卡片并发送最终文本。
 - 默认串行（`WORKERS=1`），避免多个 claude 同时消耗额度；队列满时回复“排队已满”。
 - 按 `message_id` 去重；飞书长连接**没有离线补发**，机器人重启/断网期间的消息会丢。
 - 群聊只处理带 @ 的消息；单聊直接处理。
@@ -214,6 +218,15 @@ tail -f logs/bot.log
 - `/remember <内容>`：添加当前会话记忆（AI 润色）
 - `/memory`：查看当前会话记忆
 - `/model [name|reset]`：查看/切换当前会话模型
+
+### 流式进度与状态卡片
+
+- `CLAUDE_STREAM_PROGRESS=true` 时，claude 使用 `--output-format stream-json --verbose`；bot 逐行解析 `assistant/tool_use` 和最终 `result` 事件。
+- `CLAUDE_CARD_PROGRESS=true` 时，收到任务先发一张 interactive 卡片，执行中每 2.5 秒最多 PATCH 一次，显示耗时、当前工具和最近轨迹；完成/超时/失败会更新颜色和状态。
+- 卡片只放摘要，完整结果仍以文本消息发送；工具参数会截断，避免把长命令/敏感内容放进群卡片。
+- 卡片创建失败会回退到文本回执；PATCH 失败只写日志，最终文本仍会发送。PATCH 复用机器人自己发出的消息，通常只需要 `im:message:send_as_bot`；若实际返回 403，补权限或把 `CLAUDE_CARD_PROGRESS=false` 回退到文本。
+- 流式卡片只解决“进度可见”，**不改变** `CLAUDE_TIMEOUT`；长任务仍应后台化或调大超时。
+- `CLAUDE_STREAM_PROGRESS=false` 时恢复普通 JSON/text 输出，卡片只显示开始和最终状态。
 
 ### 记忆与续聊
 
@@ -243,6 +256,8 @@ tail -f logs/bot.log
 | `/dir` 提示 static 锁定 | 该 chat 在 `run/chat-dirs.json` 里静态配置；改文件后重启 bot |
 | `/dir` 提示任务运行中 | 等当前任务结束再切换目录 |
 | 卡在“处理中…”很久 | 看 `logs/bot.log` 的 `claude 开始/结束`；调大 `CLAUDE_TIMEOUT`；检查 claude 登录状态 |
+| 状态卡片一直停在“排队中/处理中” | 看 `logs/bot.log` 是否有 `更新卡片失败`；确认 PATCH 权限；可把 `CLAUDE_CARD_PROGRESS=false` 回退文本 |
+| 流式输出异常/没有最终结果 | 检查 claude 版本是否支持 `--output-format stream-json --verbose`；可临时 `CLAUDE_STREAM_PROGRESS=false` |
 | 机器人记不住前文 | 确认 `CLAUDE_SESSION_MEMORY=true`；是否发过 `/new`；日志里看 `resume=<id>` 是否出现 |
 | `/remember` 报“超过上限” | 清理 `run/session-memory/<chat_id>.md` 或调大 `CLAUDE_MEMORY_MAX_CHARS` |
 | `/model` 切换后任务报错 | 网关未启用该模型；用 `/model reset` 恢复默认 |
