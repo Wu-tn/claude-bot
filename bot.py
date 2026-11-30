@@ -168,6 +168,7 @@ class Config:
     domain: str
     allowed_open_ids: frozenset[str]
     admin_open_ids: frozenset[str]
+    p2p_admin_only: bool
     require_chat_binding: bool
     static_bindings_file: Path
     dynamic_bindings_file: Path
@@ -213,6 +214,7 @@ class Config:
 
         allowed_open_ids = frozenset(_env_list("ALLOWED_OPEN_IDS"))
         admin_open_ids = frozenset(_env_list("ADMIN_OPEN_IDS"))
+        p2p_admin_only = _env_bool("CLAUDE_P2P_ADMIN_ONLY", True)
         require_chat_binding = _env_bool("CLAUDE_REQUIRE_CHAT_BINDING", True)
 
         workdir = _resolve_path(_env("CLAUDE_WORKDIR", str(DEFAULT_WORKDIR)))
@@ -307,6 +309,7 @@ class Config:
             domain=domain,
             allowed_open_ids=allowed_open_ids,
             admin_open_ids=admin_open_ids,
+            p2p_admin_only=p2p_admin_only,
             require_chat_binding=require_chat_binding,
             static_bindings_file=STATIC_BINDINGS_FILE,
             dynamic_bindings_file=DYNAMIC_BINDINGS_FILE,
@@ -1445,6 +1448,15 @@ class Bot:
             return
 
         is_admin = sender_id in self.cfg.admin_open_ids
+        if (self.cfg.p2p_admin_only
+                and msg.chat_type == "p2p"
+                and not is_admin):
+            self.sender.send(
+                msg.chat_id,
+                "私聊仅管理员可用。\n"
+                "你只能发送 /whoami 获取 open_id 和 chat_id。",
+            )
+            return
         if (self.cfg.allowed_open_ids
                 and sender_id not in self.cfg.allowed_open_ids
                 and not is_admin):
@@ -1666,8 +1678,9 @@ class Bot:
             self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
             return
 
-        LOG.info("收到消息 msg=%s sender=%s chat=%s len=%d preview=%r",
-                 message_id, sender_id, msg.chat_id, len(text), text[:80])
+        LOG.info("收到消息 msg=%s sender=%s chat=%s chat_type=%s len=%d preview=%r",
+                 message_id, sender_id, msg.chat_id, msg.chat_type,
+                 len(text), text[:80])
         self.sender.send(msg.chat_id, self.cfg.ack_text)
 
     # -- /remember 异步润色 ------------------------------------------------
@@ -1780,6 +1793,7 @@ def print_check(cfg: Config) -> None:
     print(f"  并发 worker     : {cfg.workers}")
     print(f"  用户白名单      : {allow_desc}")
     print(f"  管理员白名单    : {len(cfg.admin_open_ids)} 个")
+    print(f"  私聊仅管理员    : {cfg.p2p_admin_only}")
     print(f"  允许根目录      : {ALLOWED_ROOT}")
     print(f"  必须绑定目录    : {cfg.require_chat_binding}")
     bindings = BindingStore(cfg.static_bindings_file, cfg.dynamic_bindings_file)

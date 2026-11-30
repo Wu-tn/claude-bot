@@ -66,10 +66,12 @@ FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 ```dotenv
 ALLOWED_OPEN_IDS=ou_xxx
 ADMIN_OPEN_IDS=ou_xxx
+CLAUDE_P2P_ADMIN_ONLY=true
 CLAUDE_ADD_DIRS=
 ```
 
 - `ADMIN_OPEN_IDS` 里的人可以用 `/dir` 给当前 chat 绑定/解绑工作目录；白名单里其他人只能查看。
+- `CLAUDE_P2P_ADMIN_ONLY=true`：**私聊只允许管理员使用**；非管理员私聊只能发 `/whoami`（`/id` 同义），其他消息会被拒绝。群聊不受影响。
 - 工作目录必须在 `/data` 下，且不能是 `/data` 根目录或 `claude-bot` 自身目录。
 - 静态/动态绑定方式见 5.1。
 
@@ -199,6 +201,7 @@ tail -f logs/bot.log
 - 长输出按 `MAX_REPLY_CHARS` 分段，最多 `MAX_REPLY_CHUNKS` 条，超出截断。
 - `CLAUDE_TIMEOUT` 超时会终止整个进程组（SIGTERM，10 秒后 SIGKILL）。
 - **工作目录按 chat 绑定**：严格模式下未绑定的 chat 发普通任务会被拒绝，回复“需要管理员先指定工作目录”+ `chat_id`；群聊共享一个绑定，单聊每人独立。`/dir`、`/help`、`/whoami` 仍然可用。
+- **私聊仅管理员**：`CLAUDE_P2P_ADMIN_ONLY=true` 时，非管理员在单聊里只能发 `/whoami`（`/id`），其他消息（包括 `/help`、`/dir`、普通任务）都会被拒绝；群聊不受影响。
 
 ### 常用命令
 
@@ -234,6 +237,7 @@ tail -f logs/bot.log
 | 连上了但收不到消息 | 没订阅 `im.message.receive_v1`、权限没开、版本没发布、群里没 @、机器人没进群 |
 | 回复“你没有使用权限” | 把回复里的 open_id 加入 `ALLOWED_OPEN_IDS` 后重启 |
 | 回复“需要管理员先指定工作目录” | 严格绑定模式下该 chat 未绑定；管理员发 `/dir /data/...`；`/whoami` 可看 chat_id |
+| 私聊回复“私聊仅管理员可用” | `CLAUDE_P2P_ADMIN_ONLY=true` 下非管理员单聊只能 `/whoami`；用群聊或让管理员操作 |
 | `/dir` 绑定失败 | 路径必须是已存在的绝对路径、在 `/data` 下，不能是 `/data` 根或 `claude-bot` 目录 |
 | `/dir` 提示 static 锁定 | 该 chat 在 `run/chat-dirs.json` 里静态配置；改文件后重启 bot |
 | `/dir` 提示任务运行中 | 等当前任务结束再切换目录 |
