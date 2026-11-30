@@ -35,15 +35,32 @@ from lark_oapi.core.exception import EventException
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_ROOT = Path("/data/tenan").resolve()
+ALLOWED_ROOT = Path("/data").resolve()
 CLAUDE_PROJECTS_DIR = (Path.home() / ".claude" / "projects").resolve()
 DEFAULT_WORKDIR = DATA_ROOT / "agent-workspace"
 RUN_DIR = BASE_DIR / "run"
 SESSION_FILE = RUN_DIR / "sessions.json"
 SESSION_MEMORY_DIR = RUN_DIR / "session-memory"
+STATIC_BINDINGS_FILE = RUN_DIR / "chat-dirs.json"
+DYNAMIC_BINDINGS_FILE = RUN_DIR / "chat-bindings.json"
 MEMORY_FILE = RUN_DIR / "MEMORY.md"
 ENV_FILE = BASE_DIR / ".env"
 LOG = logging.getLogger("claude-bot")
 MENTION_RE = re.compile(r"@_user_\d+")
+
+HELP_TEXT = """claude-bot 命令：
+/help                 查看本帮助
+/whoami               查看你的 open_id 和当前 chat_id
+/dir                  查看当前 chat 绑定的工作目录
+/dir <路径>           管理员：给当前 chat 绑定工作目录
+/dir reset            管理员：解绑当前 chat 的工作目录
+/new                  重置当前 Claude 会话（保留目录/会话记忆/模型）
+/session              查看当前 session ID 和手动恢复命令
+/remember <内容>      添加当前会话记忆（会先 AI 润色）
+/memory               查看当前会话记忆
+/model [name|reset]   查看或切换当前会话模型
+
+直接发文本 = 执行任务；当前 chat 必须先绑定工作目录。"""
 
 PLACEHOLDER_VALUES = {"", "cli_xxx", "xxx", "your_app_id", "your_app_secret", "请填写"}
 PERMISSION_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
@@ -130,9 +147,9 @@ def _resolve_path(value: str) -> Path:
 
 def _ensure_within(path: Path, label: str, errors: list[str]) -> None:
     try:
-        path.relative_to(DATA_ROOT)
+        path.relative_to(ALLOWED_ROOT)
     except ValueError:
-        errors.append(f"{label} 必须位于 {DATA_ROOT} 内：{path}")
+        errors.append(f"{label} 必须位于 {ALLOWED_ROOT} 内：{path}")
 
 
 def _resolve_claude_bin(errors: list[str]) -> str:
@@ -150,6 +167,10 @@ class Config:
     app_secret: str
     domain: str
     allowed_open_ids: frozenset[str]
+    admin_open_ids: frozenset[str]
+    require_chat_binding: bool
+    static_bindings_file: Path
+    dynamic_bindings_file: Path
     workdir: Path
     add_dirs: tuple[Path, ...]
     read_dirs: tuple[Path, ...]
@@ -191,14 +212,20 @@ class Config:
             errors.append(f"FEISHU_DOMAIN 必须以 http(s):// 开头：{domain!r}")
 
         allowed_open_ids = frozenset(_env_list("ALLOWED_OPEN_IDS"))
+        admin_open_ids = frozenset(_env_list("ADMIN_OPEN_IDS"))
+        require_chat_binding = _env_bool("CLAUDE_REQUIRE_CHAT_BINDING", True)
 
         workdir = _resolve_path(_env("CLAUDE_WORKDIR", str(DEFAULT_WORKDIR)))
         _ensure_within(workdir, "CLAUDE_WORKDIR", errors)
+        if workdir == ALLOWED_ROOT:
+            errors.append(f"CLAUDE_WORKDIR 不能是 {ALLOWED_ROOT} 根目录")
 
         add_dirs: list[Path] = []
         for item in _env_list("CLAUDE_ADD_DIRS"):
             path = _resolve_path(item)
             _ensure_within(path, "CLAUDE_ADD_DIRS", errors)
+            if path == ALLOWED_ROOT:
+                errors.append(f"CLAUDE_ADD_DIRS 不能直接使用 {ALLOWED_ROOT}，请指定子目录")
             if not path.exists():
                 errors.append(f"CLAUDE_ADD_DIRS 中的目录不存在：{path}")
             elif not path.is_dir():
@@ -213,12 +240,14 @@ class Config:
                 errors.append(f"CLAUDE_READ_DIRS 中的目录不存在：{path}")
             elif not path.is_dir():
                 errors.append(f"CLAUDE_READ_DIRS 不是目录：{path}")
-            elif not (path.is_relative_to(DATA_ROOT)
+            elif not (path.is_relative_to(ALLOWED_ROOT)
                       or path.is_relative_to(CLAUDE_PROJECTS_DIR)):
                 errors.append(
-                    "CLAUDE_READ_DIRS 只允许 /data/tenan 或 "
+                    "CLAUDE_READ_DIRS 只允许 /data 或 "
                     f"{CLAUDE_PROJECTS_DIR} 下的目录：{path}"
                 )
+            elif path == ALLOWED_ROOT:
+                errors.append(f"CLAUDE_READ_DIRS 不能直接使用 {ALLOWED_ROOT}，请指定子目录")
             elif path not in read_dirs:
                 read_dirs.append(path)
 
@@ -277,6 +306,10 @@ class Config:
             app_secret=app_secret,
             domain=domain,
             allowed_open_ids=allowed_open_ids,
+            admin_open_ids=admin_open_ids,
+            require_chat_binding=require_chat_binding,
+            static_bindings_file=STATIC_BINDINGS_FILE,
+            dynamic_bindings_file=DYNAMIC_BINDINGS_FILE,
             workdir=workdir,
             add_dirs=tuple(add_dirs),
             read_dirs=tuple(read_dirs),
@@ -338,7 +371,8 @@ class Config:
                 path.chmod(0o600)
             except OSError:
                 pass
-        for path in (self.session_file, self.memory_file):
+        for path in (self.session_file, self.memory_file,
+                     self.static_bindings_file, self.dynamic_bindings_file):
             if path.exists():
                 try:
                     path.chmod(0o600)
@@ -519,6 +553,230 @@ class ChatLocks:
             return lock
 
 
+@dataclass(frozen=True)
+class ChatBinding:
+    workdir: Path
+    add_dirs: tuple[Path, ...] = ()
+    read_dirs: tuple[Path, ...] = ()
+    allow_bash: bool = True
+
+
+@dataclass(frozen=True)
+class ChatWorkspace:
+    workdir: Path
+    add_dirs: tuple[Path, ...]
+    read_dirs: tuple[Path, ...]
+    allow_bash: bool
+    source: str
+    bound: bool
+
+
+def _validate_binding_dir(path: Path, label: str,
+                          allow_projects: bool = False) -> Path:
+    if not path.is_absolute():
+        raise ValueError(f"{label} 必须是绝对路径：{path}")
+    try:
+        path = path.expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"{label} 无法解析：{path}（{exc}）") from exc
+    if not path.exists():
+        raise ValueError(f"{label} 不存在：{path}")
+    if not path.is_dir():
+        raise ValueError(f"{label} 不是目录：{path}")
+    if path == BASE_DIR or path.is_relative_to(BASE_DIR):
+        raise ValueError(f"{label} 不能位于机器人自身目录内：{path}")
+    if allow_projects and path.is_relative_to(CLAUDE_PROJECTS_DIR):
+        return path
+    if not path.is_relative_to(ALLOWED_ROOT):
+        raise ValueError(f"{label} 必须位于 {ALLOWED_ROOT} 内：{path}")
+    if path == ALLOWED_ROOT:
+        raise ValueError(f"{label} 不能直接使用 {ALLOWED_ROOT}，请指定具体项目子目录")
+    return path
+
+
+def _parse_binding(raw, label: str) -> ChatBinding:
+    if isinstance(raw, str):
+        data = {"workdir": raw}
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        raise ValueError(f"{label} 必须是路径字符串或对象")
+
+    workdir_raw = data.get("workdir")
+    if not isinstance(workdir_raw, str) or not workdir_raw.strip():
+        raise ValueError(f"{label}.workdir 未填写")
+    workdir = _validate_binding_dir(Path(workdir_raw), f"{label}.workdir")
+
+    add_dirs: list[Path] = []
+    raw_add = data.get("add_dirs") or []
+    if not isinstance(raw_add, list):
+        raise ValueError(f"{label}.add_dirs 必须是数组")
+    for index, item in enumerate(raw_add):
+        if not isinstance(item, str):
+            raise ValueError(f"{label}.add_dirs[{index}] 必须是字符串路径")
+        path = _validate_binding_dir(Path(item), f"{label}.add_dirs[{index}]")
+        if path != workdir and path not in add_dirs:
+            add_dirs.append(path)
+
+    read_dirs: list[Path] = []
+    raw_read = data.get("read_dirs") or []
+    if not isinstance(raw_read, list):
+        raise ValueError(f"{label}.read_dirs 必须是数组")
+    for index, item in enumerate(raw_read):
+        if not isinstance(item, str):
+            raise ValueError(f"{label}.read_dirs[{index}] 必须是字符串路径")
+        path = _validate_binding_dir(
+            Path(item), f"{label}.read_dirs[{index}]", allow_projects=True
+        )
+        if path not in read_dirs:
+            read_dirs.append(path)
+
+    allow_bash = data.get("allow_bash", True)
+    if not isinstance(allow_bash, bool):
+        raise ValueError(f"{label}.allow_bash 必须是 true/false")
+
+    return ChatBinding(
+        workdir=workdir,
+        add_dirs=tuple(add_dirs),
+        read_dirs=tuple(read_dirs),
+        allow_bash=allow_bash,
+    )
+
+
+class BindingStore:
+    """chat_id -> 工作目录绑定；static 优先且锁定，dynamic 可修改。"""
+
+    def __init__(self, static_path: Path, dynamic_path: Path) -> None:
+        self._static_path = static_path
+        self._dynamic_path = dynamic_path
+        self._lock = threading.Lock()
+        self._static: dict[str, ChatBinding] = {}
+        self._dynamic: dict[str, ChatBinding] = {}
+        self.errors: list[str] = []
+        self._load_static()
+        self._load_dynamic()
+
+    def _read_file(self, path: Path) -> dict:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            self.errors.append(f"{path}: 读取失败：{exc}")
+            return {}
+        if not isinstance(raw, dict):
+            self.errors.append(f"{path}: 顶层必须是对象")
+            return {}
+        return raw
+
+    def _load_static(self) -> None:
+        raw = self._read_file(self._static_path)
+        loaded: dict[str, ChatBinding] = {}
+        for chat_id, item in raw.items():
+            try:
+                loaded[str(chat_id)] = _parse_binding(
+                    item, f"{self._static_path.name}[{chat_id}]"
+                )
+            except ValueError as exc:
+                self.errors.append(str(exc))
+        with self._lock:
+            self._static = loaded
+
+    def _load_dynamic(self) -> None:
+        raw = self._read_file(self._dynamic_path)
+        loaded: dict[str, ChatBinding] = {}
+        for chat_id, item in raw.items():
+            try:
+                loaded[str(chat_id)] = _parse_binding(
+                    item, f"{self._dynamic_path.name}[{chat_id}]"
+                )
+            except ValueError as exc:
+                self.errors.append(str(exc))
+        with self._lock:
+            self._dynamic = loaded
+
+    def get(self, chat_id: str) -> tuple[ChatBinding, str] | None:
+        with self._lock:
+            if chat_id in self._static:
+                return self._static[chat_id], "static"
+            if chat_id in self._dynamic:
+                return self._dynamic[chat_id], "dynamic"
+        return None
+
+    def is_static(self, chat_id: str) -> bool:
+        with self._lock:
+            return chat_id in self._static
+
+    def set_dynamic(self, chat_id: str, binding: ChatBinding) -> None:
+        with self._lock:
+            self._dynamic[chat_id] = binding
+            self._save_dynamic_locked()
+
+    def remove_dynamic(self, chat_id: str) -> bool:
+        with self._lock:
+            if chat_id not in self._dynamic:
+                return False
+            del self._dynamic[chat_id]
+            self._save_dynamic_locked()
+            return True
+
+    def _save_dynamic_locked(self) -> None:
+        self._dynamic_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            chat_id: {
+                "workdir": str(binding.workdir),
+                "add_dirs": [str(p) for p in binding.add_dirs],
+                "read_dirs": [str(p) for p in binding.read_dirs],
+                "allow_bash": binding.allow_bash,
+            }
+            for chat_id, binding in self._dynamic.items()
+        }
+        tmp = self._dynamic_path.with_name(
+            f"{self._dynamic_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.chmod(0o600)
+            os.replace(tmp, self._dynamic_path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    def counts(self) -> tuple[int, int]:
+        with self._lock:
+            return len(self._static), len(self._dynamic)
+
+
+def resolve_workspace(cfg: Config, bindings: BindingStore,
+                      chat_id: str) -> ChatWorkspace | None:
+    entry = bindings.get(chat_id)
+    if entry is not None:
+        binding, source = entry
+        read_dirs = tuple(dict.fromkeys((*cfg.read_dirs, *binding.read_dirs)))
+        return ChatWorkspace(
+            workdir=binding.workdir,
+            add_dirs=binding.add_dirs,
+            read_dirs=read_dirs,
+            allow_bash=binding.allow_bash,
+            source=source,
+            bound=True,
+        )
+    if cfg.require_chat_binding:
+        return None
+    return ChatWorkspace(
+        workdir=cfg.workdir,
+        add_dirs=cfg.add_dirs,
+        read_dirs=cfg.read_dirs,
+        allow_bash=True,
+        source="default",
+        bound=False,
+    )
+
+
 def read_memory(cfg: Config) -> str:
     if not cfg.memory_enabled or not cfg.memory_file.exists():
         return ""
@@ -691,9 +949,19 @@ class FeishuSender:
 
 def build_claude_cmd(cfg: Config,
                      resume_session_id: str | None = None,
-                     model: str | None = None) -> list[str]:
+                     model: str | None = None,
+                     workspace: ChatWorkspace | None = None) -> list[str]:
     output_format = "json" if cfg.session_memory else "text"
     cmd = [cfg.claude_bin, "-p", "--output-format", output_format]
+
+    tools = cfg.tools
+    if workspace is not None and not workspace.allow_bash:
+        tools = ",".join(
+            part for part in tools.split(",")
+            if part.strip() and part.strip() != "Bash"
+        )
+    add_dirs = workspace.add_dirs if workspace is not None else cfg.add_dirs
+    read_dirs = workspace.read_dirs if workspace is not None else cfg.read_dirs
 
     if cfg.restricted:
         restricted_args = [
@@ -708,11 +976,11 @@ def build_claude_cmd(cfg: Config,
         cmd += restricted_args
         if cfg.permission_mode:
             cmd += ["--permission-mode", cfg.permission_mode]
-        if cfg.tools:
-            cmd += ["--tools", cfg.tools]
+        if tools:
+            cmd += ["--tools", tools]
 
-    if cfg.tools and not cfg.restricted:
-        cmd += ["--tools", cfg.tools]
+    if tools and not cfg.restricted:
+        cmd += ["--tools", tools]
 
     deny = []
     if cfg.protect_self:
@@ -721,8 +989,8 @@ def build_claude_cmd(cfg: Config,
             f"Read(/{BASE_DIR}/**)",
             f"Edit(/{BASE_DIR}/**)",
         ]
-    for directory in cfg.read_dirs:
-        # Claude Code 记忆目录只读：允许 Read/Grep，禁止 Edit/Write。
+    for directory in read_dirs:
+        # Claude Code 记忆目录等只读目录：允许 Read/Grep，禁止 Edit/Write。
         deny.append(f"Edit(/{directory}/**)")
 
     permissions = {"deny": deny}
@@ -755,7 +1023,7 @@ def build_claude_cmd(cfg: Config,
     if resume_session_id:
         cmd += ["--resume", resume_session_id]
 
-    for directory in (*cfg.add_dirs, *cfg.read_dirs):
+    for directory in (*add_dirs, *read_dirs):
         cmd += ["--add-dir", str(directory)]
 
     cmd += list(cfg.extra_args)
@@ -946,14 +1214,23 @@ def _is_missing_session(text: str) -> bool:
 def run_claude(cfg: Config, prompt: str,
                resume_session_id: str | None = None,
                model: str | None = None,
-               session_memory: str = "") -> RunResult:
-    cmd = build_claude_cmd(cfg, resume_session_id, model)
+               session_memory: str = "",
+               workspace: ChatWorkspace | None = None) -> RunResult:
+    cmd = build_claude_cmd(cfg, resume_session_id, model, workspace)
     effective_prompt = compose_prompt(cfg, prompt, session_memory)
+    child_env = _child_env()
+    if workspace is not None:
+        child_env["CLAUDE_BOT_ALLOWED_DIRS"] = os.pathsep.join(
+            str(p) for p in (workspace.workdir, *workspace.add_dirs)
+        )
+        child_env["CLAUDE_BOT_READ_DIRS"] = os.pathsep.join(
+            str(p) for p in workspace.read_dirs
+        )
     started = time.monotonic()
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=str(cfg.workdir),
+            cwd=str(workspace.workdir if workspace is not None else cfg.workdir),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -961,7 +1238,7 @@ def run_claude(cfg: Config, prompt: str,
             encoding="utf-8",
             errors="replace",
             start_new_session=True,
-            env=_child_env(),
+            env=child_env,
         )
     except FileNotFoundError:
         return RunResult(
@@ -991,7 +1268,8 @@ def run_claude(cfg: Config, prompt: str,
             and _is_missing_session(err + "\n" + out)):
         LOG.warning("会话不存在，自动新开会话：%s", resume_session_id)
         fallback = run_claude(
-            cfg, prompt, None, model=model, session_memory=session_memory
+            cfg, prompt, None, model=model,
+            session_memory=session_memory, workspace=workspace,
         )
         fallback.resume_fallback = True
         return fallback
@@ -1011,19 +1289,34 @@ def run_claude(cfg: Config, prompt: str,
     return RunResult(output, session_id, False, elapsed, proc.returncode)
 
 
+def _unbound_message(chat_id: str) -> str:
+    return (
+        "当前会话还没有绑定工作目录。\n"
+        "需要管理员先指定工作目录：/dir <路径>\n"
+        f"你的 chat_id：{chat_id}\n"
+        "管理员可发 /help 查看命令。"
+    )
+
+
 def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
-                 sessions: SessionStore, chat_locks: ChatLocks) -> None:
+                 sessions: SessionStore, chat_locks: ChatLocks,
+                 bindings: BindingStore) -> None:
     with chat_locks.get(task.chat_id):
+        workspace = resolve_workspace(cfg, bindings, task.chat_id)
+        if workspace is None:
+            sender.send(task.chat_id, _unbound_message(task.chat_id))
+            return
         resume_id = sessions.get(task.chat_id) if cfg.session_memory else None
         model = sessions.get_model(task.chat_id)
         session_memory = read_session_memory(cfg, task.chat_id)
-        LOG.info("claude 开始 msg=%s sender=%s chat=%s resume=%s model=%s "
-                 "session_memory_len=%d prompt_len=%d preview=%r",
-                 task.message_id, task.sender_id, task.chat_id, resume_id or "-",
+        LOG.info("claude 开始 msg=%s sender=%s chat=%s workdir=%s source=%s "
+                 "resume=%s model=%s session_memory_len=%d prompt_len=%d preview=%r",
+                 task.message_id, task.sender_id, task.chat_id,
+                 workspace.workdir, workspace.source, resume_id or "-",
                  model or "-", len(session_memory), len(task.prompt), task.prompt[:80])
         result = run_claude(
             cfg, task.prompt, resume_id,
-            model=model, session_memory=session_memory,
+            model=model, session_memory=session_memory, workspace=workspace,
         )
 
         if result.resume_fallback:
@@ -1043,14 +1336,14 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
 
 def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
                 stop: threading.Event, sessions: SessionStore,
-                chat_locks: ChatLocks) -> None:
+                chat_locks: ChatLocks, bindings: BindingStore) -> None:
     while not stop.is_set():
         try:
             task = tasks.get(timeout=0.5)
         except queue.Empty:
             continue
         try:
-            _handle_task(cfg, task, sender, sessions, chat_locks)
+            _handle_task(cfg, task, sender, sessions, chat_locks, bindings)
         except Exception:
             LOG.exception("处理任务异常 msg=%s", task.message_id)
             sender.send(task.chat_id, "处理时发生内部错误，已记录日志。")
@@ -1071,6 +1364,11 @@ class Bot:
         self.sessions = SessionStore(cfg.session_file)
         self.chat_locks = ChatLocks()
         self.memory_locks = ChatLocks()
+        self.bindings = BindingStore(
+            cfg.static_bindings_file, cfg.dynamic_bindings_file
+        )
+        for error in self.bindings.errors:
+            LOG.warning("工作目录绑定配置错误：%s", error)
 
         api = (
             lark.Client.builder()
@@ -1085,7 +1383,7 @@ class Bot:
             threading.Thread(
                 target=worker_loop,
                 args=(cfg, self.tasks, self.sender, self.stop,
-                      self.sessions, self.chat_locks),
+                      self.sessions, self.chat_locks, self.bindings),
                 name=f"claude-worker-{i + 1}",
                 daemon=True,
             )
@@ -1140,10 +1438,16 @@ class Bot:
             return
 
         if text.lower() in {"/whoami", "/id"}:
-            self.sender.send(msg.chat_id, f"你的 open_id：{sender_id}")
+            self.sender.send(
+                msg.chat_id,
+                f"你的 open_id：{sender_id}\n当前 chat_id：{msg.chat_id}",
+            )
             return
 
-        if self.cfg.allowed_open_ids and sender_id not in self.cfg.allowed_open_ids:
+        is_admin = sender_id in self.cfg.admin_open_ids
+        if (self.cfg.allowed_open_ids
+                and sender_id not in self.cfg.allowed_open_ids
+                and not is_admin):
             LOG.warning("拒绝未授权用户 open_id=%s chat=%s", sender_id, msg.chat_id)
             self.sender.send(
                 msg.chat_id,
@@ -1157,6 +1461,80 @@ class Bot:
         argument = parts[1].strip() if len(parts) > 1 else ""
         if command.startswith("/"):
             LOG.info("命令 %s chat=%s sender=%s", command, msg.chat_id, sender_id)
+
+        if command == "/help":
+            self.sender.send(msg.chat_id, HELP_TEXT)
+            return
+
+        if command == "/dir":
+            if not argument or argument.lower() in {"show", "status"}:
+                entry = self.bindings.get(msg.chat_id)
+                if entry is None:
+                    reply = (
+                        f"当前 chat_id：{msg.chat_id}\n"
+                        "工作目录：未绑定\n"
+                        "需要管理员使用 /dir <路径> 绑定后才能执行任务。"
+                    )
+                else:
+                    binding, source = entry
+                    read_dirs = tuple(dict.fromkeys(
+                        (*self.cfg.read_dirs, *binding.read_dirs)
+                    ))
+                    reply = (
+                        f"当前 chat_id：{msg.chat_id}\n"
+                        f"绑定来源：{source}\n"
+                        f"工作目录：{binding.workdir}\n"
+                        f"额外目录：{', '.join(map(str, binding.add_dirs)) or '(无)'}\n"
+                        f"只读目录：{', '.join(map(str, read_dirs)) or '(无)'}\n"
+                        f"Bash：{'允许' if binding.allow_bash else '禁止'}"
+                    )
+                    if source == "static":
+                        reply += "\n（服务端静态配置，已锁定）"
+                self.sender.send(msg.chat_id, reply)
+                return
+
+            if not is_admin:
+                self.sender.send(
+                    msg.chat_id,
+                    "需要管理员权限：只有 ADMIN_OPEN_IDS 可以修改工作目录。",
+                )
+                return
+            if self.bindings.is_static(msg.chat_id):
+                self.sender.send(
+                    msg.chat_id,
+                    "当前 chat 已由服务端 chat-dirs.json 静态锁定，不能用 /dir 修改。",
+                )
+                return
+
+            lock = self.chat_locks.get(msg.chat_id)
+            if not lock.acquire(blocking=False):
+                self.sender.send(msg.chat_id, "当前有任务正在运行，请稍后再修改工作目录。")
+                return
+            try:
+                if argument.lower() in {"reset", "clear", "unbind"}:
+                    self.bindings.remove_dynamic(msg.chat_id)
+                    self.sessions.clear(msg.chat_id)
+                    self.sender.send(
+                        msg.chat_id,
+                        "已解绑工作目录。"
+                        + ("下一条任务会被拒绝，需重新绑定。" if self.cfg.require_chat_binding else ""),
+                    )
+                    return
+                try:
+                    binding = _parse_binding(argument, "workdir")
+                except ValueError as exc:
+                    self.sender.send(msg.chat_id, f"绑定失败：{exc}")
+                    return
+                self.bindings.set_dynamic(msg.chat_id, binding)
+                self.sessions.clear(msg.chat_id)
+                self.sender.send(
+                    msg.chat_id,
+                    f"已绑定工作目录：{binding.workdir}\n"
+                    "旧会话已重置，下一条消息生效。",
+                )
+            finally:
+                lock.release()
+            return
 
         if command == "/new":
             if not self.cfg.session_memory:
@@ -1175,11 +1553,17 @@ class Bot:
                 self.sender.send(msg.chat_id, "对话记忆未启用（CLAUDE_SESSION_MEMORY=false）。")
                 return
             session_id = self.sessions.get(msg.chat_id)
+            workspace = resolve_workspace(self.cfg, self.bindings, msg.chat_id)
+            workdir = workspace.workdir if workspace is not None else None
             if session_id:
+                if workdir is not None:
+                    resume_hint = f"cd {workdir} && claude --resume {session_id}"
+                else:
+                    resume_hint = "当前未绑定工作目录，请先让管理员 /dir 绑定"
                 self.sender.send(
                     msg.chat_id,
                     f"当前会话 ID：{session_id}\n"
-                    f"手动恢复：cd {self.cfg.workdir} && claude --resume {session_id}",
+                    f"手动恢复：{resume_hint}",
                 )
             else:
                 self.sender.send(msg.chat_id, "当前还没有保存的会话；下一条消息会新建一个。")
@@ -1263,6 +1647,10 @@ class Bot:
                 msg.chat_id,
                 f"已切换当前会话模型：{name}\n下一条消息生效；网关需支持该模型。",
             )
+            return
+
+        if resolve_workspace(self.cfg, self.bindings, msg.chat_id) is None:
+            self.sender.send(msg.chat_id, _unbound_message(msg.chat_id))
             return
 
         task = Task(
@@ -1391,6 +1779,15 @@ def print_check(cfg: Config) -> None:
     print(f"  超时            : {cfg.claude_timeout}s")
     print(f"  并发 worker     : {cfg.workers}")
     print(f"  用户白名单      : {allow_desc}")
+    print(f"  管理员白名单    : {len(cfg.admin_open_ids)} 个")
+    print(f"  允许根目录      : {ALLOWED_ROOT}")
+    print(f"  必须绑定目录    : {cfg.require_chat_binding}")
+    bindings = BindingStore(cfg.static_bindings_file, cfg.dynamic_bindings_file)
+    static_count, dynamic_count = bindings.counts()
+    print(f"  静态绑定        : {static_count} 个（{cfg.static_bindings_file}）")
+    print(f"  动态绑定        : {dynamic_count} 个（{cfg.dynamic_bindings_file}）")
+    for error in bindings.errors:
+        print(f"  绑定配置错误    : {error}")
     auth_keys = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
                  "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
     auth_desc = ", ".join(
@@ -1430,10 +1827,12 @@ def main(argv: list[str] | None = None) -> int:
 
     LOG.info(
         "启动：domain=%s workdir=%s add_dirs=%s restricted=%s tools=%s workers=%d "
-        "allowlist=%d session_memory=%s long_memory=%s permission_mode=%s",
+        "allowlist=%d session_memory=%s long_memory=%s permission_mode=%s "
+        "require_binding=%s admins=%d",
         cfg.domain, cfg.workdir, [str(p) for p in cfg.add_dirs],
         cfg.restricted, cfg.tools, cfg.workers, len(cfg.allowed_open_ids),
         cfg.session_memory, cfg.memory_enabled, cfg.permission_mode,
+        cfg.require_chat_binding, len(cfg.admin_open_ids),
     )
     if not cfg.allowed_open_ids:
         LOG.warning("ALLOWED_OPEN_IDS 为空：任何能给机器人发消息的人都能触发 claude")

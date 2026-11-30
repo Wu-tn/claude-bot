@@ -57,6 +57,42 @@ def check_command(command: str) -> str | None:
     return None
 
 
+def check_scope(command: str) -> str | None:
+    """按当前会话的允许目录拦截明显的 /data 越界路径。"""
+    allowed_raw = os.environ.get("CLAUDE_BOT_ALLOWED_DIRS", "")
+    read_raw = os.environ.get("CLAUDE_BOT_READ_DIRS", "")
+    chunks = [
+        chunk for chunk in (allowed_raw + os.pathsep + read_raw).split(os.pathsep)
+        if chunk.strip()
+    ]
+    if not chunks:
+        return None
+
+    roots: list[Path] = []
+    for chunk in chunks:
+        try:
+            roots.append(Path(chunk).resolve())
+        except OSError:
+            continue
+    if not roots:
+        return None
+
+    if re.search(r"(?i)\bcd\s+\.\.", command):
+        return "不允许 cd .. 跳出当前会话目录"
+
+    for match in re.finditer(
+        r"(?<![\w.-])(/data(?:/[^\s'\"`;|&<>()]*)?)", command
+    ):
+        raw_path = match.group(1)
+        try:
+            target = Path(raw_path).resolve()
+        except OSError:
+            target = Path(raw_path)
+        if not any(target == root or target.is_relative_to(root) for root in roots):
+            return f"路径不在当前会话允许的目录内：{target}"
+    return None
+
+
 def main() -> int:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -70,6 +106,8 @@ def main() -> int:
         return 0
     command = str(tool_input.get("command") or "")
     reason = check_command(command)
+    if not reason:
+        reason = check_scope(command.replace("\\\n", " "))
     if not reason:
         return 0
 
