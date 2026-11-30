@@ -1,0 +1,26 @@
+[Unit]
+Description=Feishu Claude Bot (long connection)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/data/tenan/claude-bot
+Environment=HOME=/home/ubuntu
+Environment=PATH=/data/npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/data/tenan/claude-bot/run.sh
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 可选加固（默认不启用；启用后系统目录只读，仅 /data/tenan 可写）：
+# ProtectSystem=strict
+# ReadWritePaths=/data/tenan
+# PrivateTmp=yes
+# NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

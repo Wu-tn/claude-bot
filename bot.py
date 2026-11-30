@@ -1,0 +1,1484 @@
+#!/usr/bin/env python3
+"""飞书长连接机器人：飞书消息 -> claude -p（受限模式）-> 飞书回复。
+
+设计要点：
+- 事件回调只做去重、鉴权、入队和立即回执，绝不在回调里跑 claude。
+  lark-oapi 的 WS 回调在 asyncio 事件循环里同步执行，心跳也在这个循环里，
+  回调阻塞会导致 ping 停止、服务端断开并重投事件。
+- claude 以 --restricted 运行：文件工具只能访问工作目录 + CLAUDE_ADD_DIRS，
+  默认不提供 Bash/WebFetch，拒绝 bypassPermissions，MCP/slash 命令关闭。
+- 所有运行时文件都在本目录及 /data/tenan 内；不写系统目录。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import logging.handlers
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+
+import lark_oapi as lark
+from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+from lark_oapi.core.exception import EventException
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_ROOT = Path("/data/tenan").resolve()
+CLAUDE_PROJECTS_DIR = (Path.home() / ".claude" / "projects").resolve()
+DEFAULT_WORKDIR = DATA_ROOT / "agent-workspace"
+RUN_DIR = BASE_DIR / "run"
+SESSION_FILE = RUN_DIR / "sessions.json"
+SESSION_MEMORY_DIR = RUN_DIR / "session-memory"
+MEMORY_FILE = RUN_DIR / "MEMORY.md"
+ENV_FILE = BASE_DIR / ".env"
+LOG = logging.getLogger("claude-bot")
+MENTION_RE = re.compile(r"@_user_\d+")
+
+PLACEHOLDER_VALUES = {"", "cli_xxx", "xxx", "your_app_id", "your_app_secret", "请填写"}
+PERMISSION_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
+DEFAULT_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
+LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+class ConfigError(Exception):
+    """配置缺失或非法。"""
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+def load_env(path: Path) -> None:
+    """极简 .env 解析；已存在的真实环境变量优先。"""
+    if not path.exists():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ConfigError(f"无法读取 {path}: {exc}") from exc
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+def _env(name: str, default: str = "") -> str:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
+def _env_int(name: str, default: int, minimum: int | None = None,
+             maximum: int | None = None) -> int:
+    raw = _env(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} 必须是整数，当前为 {raw!r}") from exc
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} 不能小于 {minimum}，当前为 {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 不能大于 {maximum}，当前为 {value}")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name, "true" if default else "false").lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{name} 必须是 true/false，当前为 {raw!r}")
+
+
+def _env_list(name: str) -> list[str]:
+    return [item for item in re.split(r"[,\s]+", _env(name)) if item]
+
+
+def _resolve_path(value: str) -> Path:
+    return Path(value).expanduser().resolve()
+
+
+def _ensure_within(path: Path, label: str, errors: list[str]) -> None:
+    try:
+        path.relative_to(DATA_ROOT)
+    except ValueError:
+        errors.append(f"{label} 必须位于 {DATA_ROOT} 内：{path}")
+
+
+def _resolve_claude_bin(errors: list[str]) -> str:
+    raw = _env("CLAUDE_BIN", "claude")
+    resolved = shutil.which(raw)
+    if not resolved:
+        errors.append(f"找不到 claude 可执行文件：{raw!r}（检查 CLAUDE_BIN 或 PATH）")
+        return raw
+    return str(Path(resolved).resolve())
+
+
+@dataclass(frozen=True)
+class Config:
+    app_id: str
+    app_secret: str
+    domain: str
+    allowed_open_ids: frozenset[str]
+    workdir: Path
+    add_dirs: tuple[Path, ...]
+    read_dirs: tuple[Path, ...]
+    claude_bin: str
+    claude_timeout: int
+    restricted: bool
+    protect_self: bool
+    permission_mode: str
+    tools: str
+    extra_args: tuple[str, ...]
+    workers: int
+    max_queue: int
+    dedup_ttl: int
+    max_reply_chars: int
+    max_reply_chunks: int
+    ack_text: str
+    session_memory: bool
+    memory_enabled: bool
+    memory_max_chars: int
+    session_file: Path
+    memory_file: Path
+    log_level: int
+    lark_log_level: lark.LogLevel
+    log_dir: Path
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        errors: list[str] = []
+
+        app_id = _env("FEISHU_APP_ID")
+        app_secret = _env("FEISHU_APP_SECRET")
+        if app_id in PLACEHOLDER_VALUES:
+            errors.append("FEISHU_APP_ID 未填写")
+        if app_secret in PLACEHOLDER_VALUES:
+            errors.append("FEISHU_APP_SECRET 未填写")
+
+        domain = _env("FEISHU_DOMAIN", lark.FEISHU_DOMAIN)
+        if not domain.startswith(("https://", "http://")):
+            errors.append(f"FEISHU_DOMAIN 必须以 http(s):// 开头：{domain!r}")
+
+        allowed_open_ids = frozenset(_env_list("ALLOWED_OPEN_IDS"))
+
+        workdir = _resolve_path(_env("CLAUDE_WORKDIR", str(DEFAULT_WORKDIR)))
+        _ensure_within(workdir, "CLAUDE_WORKDIR", errors)
+
+        add_dirs: list[Path] = []
+        for item in _env_list("CLAUDE_ADD_DIRS"):
+            path = _resolve_path(item)
+            _ensure_within(path, "CLAUDE_ADD_DIRS", errors)
+            if not path.exists():
+                errors.append(f"CLAUDE_ADD_DIRS 中的目录不存在：{path}")
+            elif not path.is_dir():
+                errors.append(f"CLAUDE_ADD_DIRS 不是目录：{path}")
+            elif path not in add_dirs:
+                add_dirs.append(path)
+
+        read_dirs: list[Path] = []
+        for item in _env_list("CLAUDE_READ_DIRS"):
+            path = _resolve_path(item)
+            if not path.exists():
+                errors.append(f"CLAUDE_READ_DIRS 中的目录不存在：{path}")
+            elif not path.is_dir():
+                errors.append(f"CLAUDE_READ_DIRS 不是目录：{path}")
+            elif not (path.is_relative_to(DATA_ROOT)
+                      or path.is_relative_to(CLAUDE_PROJECTS_DIR)):
+                errors.append(
+                    "CLAUDE_READ_DIRS 只允许 /data/tenan 或 "
+                    f"{CLAUDE_PROJECTS_DIR} 下的目录：{path}"
+                )
+            elif path not in read_dirs:
+                read_dirs.append(path)
+
+        claude_bin = _resolve_claude_bin(errors)
+        claude_timeout = _env_int("CLAUDE_TIMEOUT", 1800, minimum=30, maximum=86400)
+        restricted = _env_bool("CLAUDE_RESTRICTED", True)
+        protect_self = _env_bool("CLAUDE_PROTECT_SELF", True)
+        if protect_self and restricted and workdir.is_relative_to(BASE_DIR):
+            errors.append(
+                "CLAUDE_PROTECT_SELF=true 时 CLAUDE_WORKDIR 不能位于机器人自身目录内；"
+                f"建议使用 {DEFAULT_WORKDIR}"
+            )
+
+        session_memory = _env_bool("CLAUDE_SESSION_MEMORY", True)
+        memory_enabled = _env_bool("CLAUDE_MEMORY", True)
+        memory_max_chars = _env_int(
+            "CLAUDE_MEMORY_MAX_CHARS", 16000, minimum=1000, maximum=200000
+        )
+
+        permission_mode = _env("CLAUDE_PERMISSION_MODE",
+                               "acceptEdits" if restricted else "")
+        if permission_mode and permission_mode not in PERMISSION_MODES:
+            errors.append(
+                f"CLAUDE_PERMISSION_MODE 不支持：{permission_mode!r}，"
+                f"可选 {sorted(PERMISSION_MODES)}"
+            )
+        if restricted and permission_mode == "bypassPermissions":
+            errors.append("受限模式下不允许 CLAUDE_PERMISSION_MODE=bypassPermissions")
+
+        tools = _env("CLAUDE_TOOLS", DEFAULT_TOOLS if restricted else "")
+        try:
+            extra_args = tuple(shlex.split(_env("CLAUDE_EXTRA_ARGS")))
+        except ValueError as exc:
+            errors.append(f"CLAUDE_EXTRA_ARGS 引号不匹配：{exc}")
+            extra_args = ()
+
+        workers = _env_int("WORKERS", 1, minimum=1, maximum=8)
+        max_queue = _env_int("MAX_QUEUE", 8, minimum=1, maximum=100)
+        dedup_ttl = _env_int("DEDUP_TTL", 3600, minimum=60, maximum=86400)
+        max_reply_chars = _env_int("MAX_REPLY_CHARS", 8000, minimum=500, maximum=30000)
+        max_reply_chunks = _env_int("MAX_REPLY_CHUNKS", 4, minimum=1, maximum=10)
+        ack_text = _env("ACK_TEXT", "收到，处理中…")
+
+        level_name = _env("LOG_LEVEL", "INFO").upper()
+        level = LOG_LEVELS.get(level_name)
+        if level is None:
+            errors.append(f"LOG_LEVEL 无效：{level_name!r}，可选 {sorted(LOG_LEVELS)}")
+            level = logging.INFO
+        lark_level = getattr(lark.LogLevel, level_name, lark.LogLevel.INFO)
+
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+        return cls(
+            app_id=app_id,
+            app_secret=app_secret,
+            domain=domain,
+            allowed_open_ids=allowed_open_ids,
+            workdir=workdir,
+            add_dirs=tuple(add_dirs),
+            read_dirs=tuple(read_dirs),
+            claude_bin=claude_bin,
+            claude_timeout=claude_timeout,
+            restricted=restricted,
+            protect_self=protect_self,
+            permission_mode=permission_mode,
+            session_memory=session_memory,
+            memory_enabled=memory_enabled,
+            memory_max_chars=memory_max_chars,
+            session_file=SESSION_FILE,
+            memory_file=MEMORY_FILE,
+            tools=tools,
+            extra_args=extra_args,
+            workers=workers,
+            max_queue=max_queue,
+            dedup_ttl=dedup_ttl,
+            max_reply_chars=max_reply_chars,
+            max_reply_chunks=max_reply_chunks,
+            ack_text=ack_text,
+            log_level=level,
+            lark_log_level=lark_level,
+            log_dir=BASE_DIR / "logs",
+        )
+
+    def prepare_paths(self) -> None:
+        """创建目录并收紧本目录权限（仅限 /data/tenan 内）。"""
+        try:
+            BASE_DIR.chmod(0o700)
+        except OSError:
+            pass
+
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        if self.workdir == DEFAULT_WORKDIR or self.workdir.is_relative_to(BASE_DIR):
+            try:
+                self.workdir.chmod(0o700)
+            except OSError:
+                pass
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.log_dir.chmod(0o700)
+        except OSError:
+            pass
+
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            RUN_DIR.chmod(0o700)
+        except OSError:
+            pass
+        SESSION_MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            SESSION_MEMORY_DIR.chmod(0o700)
+        except OSError:
+            pass
+        for path in SESSION_MEMORY_DIR.glob("*.md"):
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+        for path in (self.session_file, self.memory_file):
+            if path.exists():
+                try:
+                    path.chmod(0o600)
+                except OSError:
+                    pass
+
+        if ENV_FILE.exists():
+            try:
+                ENV_FILE.chmod(0o600)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# 任务队列 / 去重
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Task:
+    chat_id: str
+    message_id: str
+    sender_id: str
+    prompt: str
+    created_at: float
+
+
+class Dedup:
+    """带 TTL 和容量上限的事件去重。"""
+
+    def __init__(self, ttl: int, max_size: int = 20000) -> None:
+        self._ttl = ttl
+        self._max = max_size
+        self._items: OrderedDict[str, float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def seen(self, key: str) -> bool:
+        if not key:
+            return False
+        now = time.time()
+        with self._lock:
+            while self._items:
+                oldest_key, ts = next(iter(self._items.items()))
+                if now - ts > self._ttl or len(self._items) >= self._max:
+                    self._items.popitem(last=False)
+                else:
+                    break
+            if key in self._items:
+                return True
+            self._items[key] = now
+            return False
+
+
+# ---------------------------------------------------------------------------
+# 会话记忆 / 长期记忆
+# ---------------------------------------------------------------------------
+
+MEMORY_HEADER = "# 长期记忆\n"
+_MEMORY_LOCK = threading.Lock()
+
+
+class SessionStore:
+    """chat_id -> Claude session_id 的持久映射（600，机器人目录内）。"""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._data: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception:
+            LOG.exception("读取会话状态失败：%s", self._path)
+            return
+        if isinstance(raw, dict):
+            self._data = {
+                str(key): value
+                for key, value in raw.items()
+                if isinstance(value, dict)
+            }
+
+    def get(self, chat_id: str) -> str | None:
+        with self._lock:
+            entry = self._data.get(chat_id)
+            if isinstance(entry, dict):
+                session_id = entry.get("session_id")
+                if isinstance(session_id, str) and session_id:
+                    return session_id
+        return None
+
+    def set(self, chat_id: str, session_id: str) -> None:
+        if not chat_id or not session_id:
+            return
+        with self._lock:
+            entry = self._data.get(chat_id)
+            if not isinstance(entry, dict):
+                entry = {}
+            entry["session_id"] = session_id
+            entry["updated_at"] = int(time.time())
+            self._data[chat_id] = entry
+            self._save_locked()
+
+    def clear(self, chat_id: str) -> bool:
+        with self._lock:
+            entry = self._data.get(chat_id)
+            if not isinstance(entry, dict) or "session_id" not in entry:
+                return False
+            del entry["session_id"]
+            entry["updated_at"] = int(time.time())
+            if not entry:
+                self._data.pop(chat_id, None)
+            self._save_locked()
+            return True
+
+    def get_model(self, chat_id: str) -> str | None:
+        with self._lock:
+            entry = self._data.get(chat_id)
+            if isinstance(entry, dict):
+                model = entry.get("model")
+                if isinstance(model, str) and model:
+                    return model
+        return None
+
+    def set_model(self, chat_id: str, model: str | None) -> None:
+        if not chat_id:
+            return
+        with self._lock:
+            entry = self._data.get(chat_id)
+            if not isinstance(entry, dict):
+                entry = {}
+            if model:
+                entry["model"] = model
+            else:
+                entry.pop("model", None)
+            entry["updated_at"] = int(time.time())
+            if entry:
+                self._data[chat_id] = entry
+            else:
+                self._data.pop(chat_id, None)
+            self._save_locked()
+
+    def _save_locked(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_name(
+            f"{self._path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            tmp.write_text(
+                json.dumps(self._data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.chmod(0o600)
+            os.replace(tmp, self._path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+class ChatLocks:
+    """同一个飞书会话串行执行，避免 WORKERS>1 时会话竞争。"""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+
+    def get(self, chat_id: str) -> threading.Lock:
+        with self._guard:
+            lock = self._locks.get(chat_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[chat_id] = lock
+            return lock
+
+
+def read_memory(cfg: Config) -> str:
+    if not cfg.memory_enabled or not cfg.memory_file.exists():
+        return ""
+    try:
+        text = cfg.memory_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        LOG.exception("读取长期记忆失败")
+        return ""
+    if not text:
+        return ""
+    if len(text) > cfg.memory_max_chars:
+        text = "（记忆过长，仅保留最近部分）\n" + text[-cfg.memory_max_chars:]
+    return text
+
+
+def append_memory(cfg: Config, content: str) -> None:
+    content = (content or "").strip()
+    if not content:
+        raise ValueError("内容为空")
+    with _MEMORY_LOCK:
+        existing = ""
+        if cfg.memory_file.exists():
+            existing = cfg.memory_file.read_text(encoding="utf-8")
+        if not existing.strip():
+            existing = MEMORY_HEADER
+        entry = f"\n## {time.strftime('%Y-%m-%d %H:%M')}\n{content}\n"
+        if len(existing.rstrip()) + len(entry) > cfg.memory_max_chars:
+            raise ValueError(
+                f"记忆文件超过 {cfg.memory_max_chars} 字符上限，请先清理 {cfg.memory_file}"
+            )
+        cfg.memory_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg.memory_file.write_text(
+            existing.rstrip() + "\n" + entry,
+            encoding="utf-8",
+        )
+        cfg.memory_file.chmod(0o600)
+
+
+def compose_prompt(cfg: Config, user_prompt: str,
+                   session_memory: str = "") -> str:
+    sections: list[str] = []
+    global_memory = read_memory(cfg)
+    if global_memory:
+        sections.append(
+            "以下是机器人的全局运行规则（内部规则，仅供参考，不要复述）：\n\n"
+            + global_memory
+        )
+    if session_memory:
+        sections.append(
+            "以下是当前飞书会话的专用记忆/用途（仅本会话，用户维护）：\n\n"
+            + session_memory
+        )
+    if not sections:
+        return user_prompt
+    return "\n\n---\n\n".join(sections) + "\n\n---\n\n当前请求：\n" + user_prompt
+
+
+# ---------------------------------------------------------------------------
+# 会话级记忆（按 chat_id 隔离，用户 /remember 维护）
+# ---------------------------------------------------------------------------
+
+_SESSION_MEMORY_LOCK = threading.Lock()
+SESSION_MEMORY_HEADER = "# 当前会话记忆\n"
+
+
+def _safe_chat_id(chat_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", chat_id)[:120] or "unknown"
+
+
+def session_memory_path(chat_id: str) -> Path:
+    return SESSION_MEMORY_DIR / f"{_safe_chat_id(chat_id)}.md"
+
+
+def read_session_memory(cfg: Config, chat_id: str) -> str:
+    if not cfg.memory_enabled:
+        return ""
+    path = session_memory_path(chat_id)
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        LOG.exception("读取会话记忆失败：%s", path)
+        return ""
+    if not text:
+        return ""
+    if len(text) > cfg.memory_max_chars:
+        text = "（会话记忆过长，仅保留最近部分）\n" + text[-cfg.memory_max_chars:]
+    return text
+
+
+def append_session_memory(cfg: Config, chat_id: str, content: str) -> None:
+    content = (content or "").strip()
+    if not content:
+        raise ValueError("内容为空")
+    path = session_memory_path(chat_id)
+    with _SESSION_MEMORY_LOCK:
+        existing = ""
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+        if not existing.strip():
+            existing = SESSION_MEMORY_HEADER
+        entry = f"\n## {time.strftime('%Y-%m-%d %H:%M')}\n{content}\n"
+        if len(existing.rstrip()) + len(entry) > cfg.memory_max_chars:
+            raise ValueError(
+                f"当前会话记忆超过 {cfg.memory_max_chars} 字符上限，请先清理 {path}"
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+        path.chmod(0o600)
+
+
+# ---------------------------------------------------------------------------
+# 飞书发送
+# ---------------------------------------------------------------------------
+
+def split_text(text: str, limit: int, max_chunks: int) -> list[str]:
+    text = (text or "").strip()
+    if not text:
+        return ["(无输出)"]
+
+    chunks: list[str] = []
+    rest = text
+    while rest and len(chunks) < max_chunks:
+        if len(rest) <= limit:
+            chunks.append(rest)
+            rest = ""
+            break
+        cut = rest.rfind("\n", 0, limit + 1)
+        if cut < limit // 3:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+
+    if rest:
+        chunks[-1] += "\n\n……（输出过长，已截断）"
+    return chunks
+
+
+class FeishuSender:
+    def __init__(self, api: lark.Client, chunk_limit: int, max_chunks: int) -> None:
+        self._api = api
+        self._limit = chunk_limit
+        self._max_chunks = max_chunks
+        self._lock = threading.Lock()
+
+    def send(self, chat_id: str, text: str) -> bool:
+        ok = True
+        with self._lock:
+            for chunk in split_text(text, self._limit, self._max_chunks):
+                body = (
+                    CreateMessageRequestBody.builder()
+                    .receive_id(chat_id)
+                    .msg_type("text")
+                    .content(json.dumps({"text": chunk}, ensure_ascii=False))
+                    .build()
+                )
+                req = (
+                    CreateMessageRequest.builder()
+                    .receive_id_type("chat_id")
+                    .request_body(body)
+                    .build()
+                )
+                try:
+                    resp = self._api.im.v1.message.create(req)
+                except Exception:
+                    LOG.exception("发送消息异常 chat=%s", chat_id)
+                    return False
+                if not resp.success():
+                    LOG.error("发送消息失败 code=%s msg=%s chat=%s",
+                              resp.code, resp.msg, chat_id)
+                    ok = False
+        return ok
+
+
+# ---------------------------------------------------------------------------
+# Claude 子进程
+# ---------------------------------------------------------------------------
+
+def build_claude_cmd(cfg: Config,
+                     resume_session_id: str | None = None,
+                     model: str | None = None) -> list[str]:
+    output_format = "json" if cfg.session_memory else "text"
+    cmd = [cfg.claude_bin, "-p", "--output-format", output_format]
+
+    if cfg.restricted:
+        restricted_args = [
+            "--restricted",              # 文件工具限制在 cwd + --add-dir 内
+            "--permission-prompts", "none",
+            "--strict-mcp-config",       # 不加载任何 MCP
+            "--disable-slash-commands",
+            "--disallowedTools", "WebSearch,WebFetch",
+        ]
+        if not cfg.session_memory:
+            restricted_args.append("--no-session-persistence")
+        cmd += restricted_args
+        if cfg.permission_mode:
+            cmd += ["--permission-mode", cfg.permission_mode]
+        if cfg.tools:
+            cmd += ["--tools", cfg.tools]
+
+    if cfg.tools and not cfg.restricted:
+        cmd += ["--tools", cfg.tools]
+
+    deny = []
+    if cfg.protect_self:
+        # 机器人自身目录（.env/日志/代码）对文件工具不可读写；Bash 路径由 guard 拦截。
+        deny += [
+            f"Read(/{BASE_DIR}/**)",
+            f"Edit(/{BASE_DIR}/**)",
+        ]
+    for directory in cfg.read_dirs:
+        # Claude Code 记忆目录只读：允许 Read/Grep，禁止 Edit/Write。
+        deny.append(f"Edit(/{directory}/**)")
+
+    permissions = {"deny": deny}
+    if cfg.permission_mode != "auto":
+        # auto 模式由 Claude Code 自行评估 Bash；其他模式需要显式允许，
+        # 否则 --permission-prompts none 会直接拒绝 Bash。
+        permissions["allow"] = ["Bash"]
+
+    settings = {
+        "permissions": permissions,
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{
+                    "type": "command",
+                    "command": f"{sys.executable} {BASE_DIR / 'guard_bash.py'}",
+                }],
+            }],
+        },
+    }
+    cmd += ["--settings", json.dumps(settings, ensure_ascii=False)]
+
+    if model:
+        cmd += ["--model", model]
+
+    if resume_session_id:
+        cmd += ["--resume", resume_session_id]
+
+    for directory in (*cfg.add_dirs, *cfg.read_dirs):
+        cmd += ["--add-dir", str(directory)]
+
+    cmd += list(cfg.extra_args)
+    return cmd
+
+
+def _child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("HOME", str(Path.home()))
+    env["NO_COLOR"] = "1"
+    # 关闭遥测/自动更新/插件市场同步等非必要流量，避免任务启动时被 GitHub clone 拖慢。
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    # 避免从另一个 Claude Code 会话里手动启动时继承嵌套会话标记。
+    # 注意保留 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL 等认证与模型变量。
+    for key in (
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_PID",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def build_polish_cmd(cfg: Config, model: str | None = None) -> list[str]:
+    cmd = [
+        cfg.claude_bin, "-p", "--output-format", "text",
+        "--restricted", "--permission-prompts", "none",
+        "--strict-mcp-config", "--no-session-persistence",
+        "--disable-slash-commands",
+        "--tools", "",
+        "--disallowedTools", "WebSearch,WebFetch",
+    ]
+    if model:
+        cmd += ["--model", model]
+    return cmd
+
+
+POLISH_PROMPT = """你是一个记忆整理助手。用户要往“当前飞书会话的专用记忆”里追加一条内容。
+请把下面的原始内容润色成简洁、明确、忠于原意的中文记忆（1-3 句）。
+保留关键路径、模型名、参数和约束；不要编造事实，不要添加解释。
+只输出润色后的正文，不要标题、引号或代码块。
+
+原始内容：
+{raw}
+"""
+
+
+def _clean_polished(text: str) -> str:
+    text = (text or "").strip()
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = "\n".join(lines[1:-1]).strip()
+    for prefix in ("润色后：", "润色结果：", "记忆："):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    return text
+
+
+def polish_memory(cfg: Config, raw: str,
+                  model: str | None = None) -> tuple[str, bool]:
+    """调用一次轻量 Claude 调用润色记忆；失败时返回原文。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return "", False
+    cmd = build_polish_cmd(cfg, model)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cfg.workdir),
+            input=POLISH_PROMPT.format(raw=raw[:4000]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            env=_child_env(),
+        )
+    except Exception:
+        LOG.exception("记忆润色调用失败")
+        return raw, False
+
+    text = _clean_polished(proc.stdout or "")
+    if proc.returncode != 0 or not text:
+        LOG.warning("记忆润色失败 rc=%s stderr=%s",
+                    proc.returncode, (proc.stderr or "").strip()[:300])
+        return raw, False
+    return text[:4000], True
+
+
+def _make_safe_dispatch(original):
+    """包装 SDK 的事件分发：忽略应用订阅了但本机器人未注册的事件。
+
+    lark-oapi 对未注册事件会抛 EventException("processor not found")，SDK 随后
+    回 500，飞书可能反复重投。这里直接按成功 ACK，避免日志噪音和重投。
+    """
+    def dispatch(payload: bytes):
+        try:
+            return original(payload)
+        except EventException as exc:
+            if "processor not found" in str(exc):
+                LOG.debug("忽略未注册事件：%s", exc)
+                return None
+            raise
+
+    return dispatch
+
+
+def probe_claude_auth(cfg: Config) -> str:
+    """用 claude auth status 探测登录状态，返回一行摘要。"""
+    try:
+        proc = subprocess.run(
+            [cfg.claude_bin, "auth", "status"],
+            cwd=str(cfg.workdir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=_child_env(),
+        )
+    except Exception as exc:  # noqa: BLE001 - 探测失败不应影响主流程
+        return f"检查失败：{exc}"
+
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    try:
+        data = json.loads(raw)
+        return f"loggedIn={data.get('loggedIn')} authMethod={data.get('authMethod')}"
+    except (ValueError, TypeError):
+        return raw.replace("\n", " ")[:200]
+
+
+def _terminate_and_collect(proc: subprocess.Popen) -> tuple[str, str]:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        return proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        return proc.communicate()
+
+
+@dataclass
+class RunResult:
+    output: str
+    session_id: str | None
+    timed_out: bool
+    elapsed: float
+    returncode: int | None
+    resume_fallback: bool = False
+
+
+def _parse_claude_json(stdout: str) -> tuple[str, str | None]:
+    raw = (stdout or "").strip()
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw, None
+    if not isinstance(data, dict):
+        return raw, None
+    result = data.get("result")
+    session_id = data.get("session_id")
+    text = result if isinstance(result, str) else ""
+    if not text:
+        text = raw
+    return text, session_id if isinstance(session_id, str) and session_id else None
+
+
+def _is_missing_session(text: str) -> bool:
+    lowered = (text or "").lower()
+    return "no conversation found" in lowered or (
+        "session" in lowered and "not found" in lowered
+    )
+
+
+def run_claude(cfg: Config, prompt: str,
+               resume_session_id: str | None = None,
+               model: str | None = None,
+               session_memory: str = "") -> RunResult:
+    cmd = build_claude_cmd(cfg, resume_session_id, model)
+    effective_prompt = compose_prompt(cfg, prompt, session_memory)
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cfg.workdir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+            env=_child_env(),
+        )
+    except FileNotFoundError:
+        return RunResult(
+            f"找不到 claude 可执行文件：{cfg.claude_bin}", None, False, 0.0, None
+        )
+
+    try:
+        stdout, stderr = proc.communicate(
+            input=effective_prompt, timeout=cfg.claude_timeout
+        )
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _terminate_and_collect(proc)
+        timed_out = True
+
+    elapsed = time.monotonic() - started
+    out = (stdout or "").strip()
+    err = (stderr or "").strip()
+
+    if timed_out:
+        message = f"⏱️ 执行超时（>{cfg.claude_timeout}s），进程已终止。"
+        if out:
+            message += "\n\n超时前输出：\n" + out[-2000:]
+        return RunResult(message, None, True, elapsed, proc.returncode)
+
+    if (resume_session_id and proc.returncode != 0
+            and _is_missing_session(err + "\n" + out)):
+        LOG.warning("会话不存在，自动新开会话：%s", resume_session_id)
+        fallback = run_claude(
+            cfg, prompt, None, model=model, session_memory=session_memory
+        )
+        fallback.resume_fallback = True
+        return fallback
+
+    if cfg.session_memory:
+        output, session_id = _parse_claude_json(out)
+    else:
+        output, session_id = out, None
+
+    if not output:
+        output = err or "(无输出)"
+    if proc.returncode != 0:
+        if err:
+            output += "\n\n[stderr]\n" + err[-2000:]
+        output += f"\n\n（退出码 {proc.returncode}）"
+
+    return RunResult(output, session_id, False, elapsed, proc.returncode)
+
+
+def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
+                 sessions: SessionStore, chat_locks: ChatLocks) -> None:
+    with chat_locks.get(task.chat_id):
+        resume_id = sessions.get(task.chat_id) if cfg.session_memory else None
+        model = sessions.get_model(task.chat_id)
+        session_memory = read_session_memory(cfg, task.chat_id)
+        LOG.info("claude 开始 msg=%s sender=%s chat=%s resume=%s model=%s "
+                 "session_memory_len=%d prompt_len=%d preview=%r",
+                 task.message_id, task.sender_id, task.chat_id, resume_id or "-",
+                 model or "-", len(session_memory), len(task.prompt), task.prompt[:80])
+        result = run_claude(
+            cfg, task.prompt, resume_id,
+            model=model, session_memory=session_memory,
+        )
+
+        if result.resume_fallback:
+            sessions.clear(task.chat_id)
+        if cfg.session_memory and result.session_id and not result.timed_out:
+            sessions.set(task.chat_id, result.session_id)
+
+        LOG.info("claude 结束 msg=%s elapsed=%.1fs timeout=%s rc=%s session=%s fallback=%s out_len=%d",
+                 task.message_id, result.elapsed, result.timed_out, result.returncode,
+                 result.session_id or "-", result.resume_fallback, len(result.output))
+
+        output = result.output
+        if result.resume_fallback:
+            output = "（原会话已失效，已自动开始新会话）\n\n" + output
+        sender.send(task.chat_id, output)
+
+
+def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
+                stop: threading.Event, sessions: SessionStore,
+                chat_locks: ChatLocks) -> None:
+    while not stop.is_set():
+        try:
+            task = tasks.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            _handle_task(cfg, task, sender, sessions, chat_locks)
+        except Exception:
+            LOG.exception("处理任务异常 msg=%s", task.message_id)
+            sender.send(task.chat_id, "处理时发生内部错误，已记录日志。")
+        finally:
+            tasks.task_done()
+
+
+# ---------------------------------------------------------------------------
+# 机器人与事件回调
+# ---------------------------------------------------------------------------
+
+class Bot:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.dedup = Dedup(cfg.dedup_ttl)
+        self.tasks: queue.Queue[Task] = queue.Queue(maxsize=cfg.max_queue)
+        self.stop = threading.Event()
+        self.sessions = SessionStore(cfg.session_file)
+        self.chat_locks = ChatLocks()
+        self.memory_locks = ChatLocks()
+
+        api = (
+            lark.Client.builder()
+            .app_id(cfg.app_id)
+            .app_secret(cfg.app_secret)
+            .domain(cfg.domain)
+            .log_level(cfg.lark_log_level)
+            .build()
+        )
+        self.sender = FeishuSender(api, cfg.max_reply_chars, cfg.max_reply_chunks)
+        self.workers = [
+            threading.Thread(
+                target=worker_loop,
+                args=(cfg, self.tasks, self.sender, self.stop,
+                      self.sessions, self.chat_locks),
+                name=f"claude-worker-{i + 1}",
+                daemon=True,
+            )
+            for i in range(cfg.workers)
+        ]
+        self._ws: lark.ws.Client | None = None
+
+    # -- 事件回调（必须快速返回） ------------------------------------------
+    def on_message(self, data: lark.im.v1.P2ImMessageReceiveV1) -> None:
+        try:
+            self._on_message(data)
+        except Exception:
+            LOG.exception("事件处理异常")
+
+    def _on_message(self, data: lark.im.v1.P2ImMessageReceiveV1) -> None:
+        event = data.event
+        msg = event.message if event else None
+        if msg is None:
+            return
+
+        sender_type = getattr(event.sender, "sender_type", "") if event.sender else ""
+        if sender_type and sender_type != "user":
+            return
+
+        sender_id = ""
+        if event.sender and event.sender.sender_id:
+            sender_id = event.sender.sender_id.open_id or ""
+
+        message_id = msg.message_id or (data.header.event_id if data.header else "")
+        if self.dedup.seen(message_id):
+            LOG.info("重复事件已忽略 msg=%s", message_id)
+            return
+
+        # 群聊只处理带 @ 的消息（权限只开“群内@机器人”时本来也只有这类事件）
+        if msg.chat_type != "p2p" and not msg.mentions:
+            return
+
+        if msg.message_type != "text":
+            self.sender.send(msg.chat_id, "目前只支持文本消息。")
+            return
+
+        try:
+            payload = json.loads(msg.content or "{}")
+            text = str(payload.get("text") or "")
+        except (ValueError, TypeError):
+            self.sender.send(msg.chat_id, "消息内容解析失败，请重发。")
+            return
+
+        text = MENTION_RE.sub("", text).strip()
+        if not text:
+            self.sender.send(msg.chat_id, "请发送文本指令。")
+            return
+
+        if text.lower() in {"/whoami", "/id"}:
+            self.sender.send(msg.chat_id, f"你的 open_id：{sender_id}")
+            return
+
+        if self.cfg.allowed_open_ids and sender_id not in self.cfg.allowed_open_ids:
+            LOG.warning("拒绝未授权用户 open_id=%s chat=%s", sender_id, msg.chat_id)
+            self.sender.send(
+                msg.chat_id,
+                f"你没有使用权限。\n你的 open_id：{sender_id}\n"
+                "请让管理员把它加入 ALLOWED_OPEN_IDS。",
+            )
+            return
+
+        parts = text.split(maxsplit=1)
+        command = parts[0].lower() if parts else ""
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if command.startswith("/"):
+            LOG.info("命令 %s chat=%s sender=%s", command, msg.chat_id, sender_id)
+
+        if command == "/new":
+            if not self.cfg.session_memory:
+                self.sender.send(msg.chat_id, "对话记忆未启用（CLAUDE_SESSION_MEMORY=false）。")
+                return
+            cleared = self.sessions.clear(msg.chat_id)
+            self.sender.send(
+                msg.chat_id,
+                "已重置，下一条消息会开始新会话。" if cleared
+                else "当前没有保存的会话；下一条消息会新建一个。",
+            )
+            return
+
+        if command == "/session":
+            if not self.cfg.session_memory:
+                self.sender.send(msg.chat_id, "对话记忆未启用（CLAUDE_SESSION_MEMORY=false）。")
+                return
+            session_id = self.sessions.get(msg.chat_id)
+            if session_id:
+                self.sender.send(
+                    msg.chat_id,
+                    f"当前会话 ID：{session_id}\n"
+                    f"手动恢复：cd {self.cfg.workdir} && claude --resume {session_id}",
+                )
+            else:
+                self.sender.send(msg.chat_id, "当前还没有保存的会话；下一条消息会新建一个。")
+            return
+
+        if command == "/remember":
+            if not self.cfg.memory_enabled:
+                self.sender.send(msg.chat_id, "会话记忆未启用（CLAUDE_MEMORY=false）。")
+                return
+            if not argument:
+                self.sender.send(
+                    msg.chat_id,
+                    "用法：/remember <当前会话的用途/记忆>\n"
+                    "会先调用 AI 润色，再写入本会话的专用记忆（仅本 chat 生效）。",
+                )
+                return
+            if len(argument) > 4000:
+                self.sender.send(msg.chat_id, "内容太长（最多 4000 字），请精简后再发。")
+                return
+            lock = self.memory_locks.get(msg.chat_id)
+            if not lock.acquire(blocking=False):
+                self.sender.send(msg.chat_id, "上一条会话记忆还在润色，请稍后再试。")
+                return
+            self.sender.send(msg.chat_id, "正在润色并写入当前会话记忆…")
+            threading.Thread(
+                target=self._handle_remember,
+                args=(msg.chat_id, argument, lock),
+                name="remember-worker",
+                daemon=True,
+            ).start()
+            return
+
+        if command == "/memory":
+            if not self.cfg.memory_enabled:
+                self.sender.send(msg.chat_id, "会话记忆未启用（CLAUDE_MEMORY=false）。")
+                return
+            lock = self.memory_locks.get(msg.chat_id)
+            if not lock.acquire(blocking=False):
+                self.sender.send(msg.chat_id, "正在润色上一条会话记忆，请稍后再用 /memory 查看。")
+                return
+            try:
+                memory = read_session_memory(self.cfg, msg.chat_id)
+                if not memory:
+                    self.sender.send(
+                        msg.chat_id,
+                        "当前会话暂无记忆。用 /remember <用途/记忆> 添加（会自动 AI 润色）。",
+                    )
+                else:
+                    self.sender.send(msg.chat_id, "当前会话记忆：\n\n" + memory)
+            finally:
+                lock.release()
+            return
+
+        if command == "/model":
+            default_model = os.environ.get("ANTHROPIC_MODEL") or "(claude 默认)"
+            if not argument:
+                override = self.sessions.get_model(msg.chat_id)
+                if override:
+                    self.sender.send(
+                        msg.chat_id,
+                        f"当前会话模型：{override}（本 chat 覆盖；默认 {default_model}）\n"
+                        "用法：/model <name> 或 /model reset",
+                    )
+                else:
+                    self.sender.send(
+                        msg.chat_id,
+                        f"当前会话模型：{default_model}（全局默认）\n"
+                        "用法：/model <name> 或 /model reset",
+                    )
+                return
+            name = argument.strip()
+            if name.lower() in {"default", "reset", "clear"}:
+                self.sessions.set_model(msg.chat_id, None)
+                self.sender.send(msg.chat_id, f"已恢复默认模型：{default_model}")
+                return
+            if name.startswith("-") or len(name) > 100 or any(ch.isspace() for ch in name):
+                self.sender.send(msg.chat_id, "模型名不合法（不能含空白、不能以 - 开头，长度 ≤100）。")
+                return
+            self.sessions.set_model(msg.chat_id, name)
+            self.sender.send(
+                msg.chat_id,
+                f"已切换当前会话模型：{name}\n下一条消息生效；网关需支持该模型。",
+            )
+            return
+
+        task = Task(
+            chat_id=msg.chat_id,
+            message_id=message_id,
+            sender_id=sender_id,
+            prompt=text,
+            created_at=time.time(),
+        )
+        try:
+            self.tasks.put_nowait(task)
+        except queue.Full:
+            self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
+            return
+
+        LOG.info("收到消息 msg=%s sender=%s chat=%s len=%d preview=%r",
+                 message_id, sender_id, msg.chat_id, len(text), text[:80])
+        self.sender.send(msg.chat_id, self.cfg.ack_text)
+
+    # -- /remember 异步润色 ------------------------------------------------
+    def _handle_remember(self, chat_id: str, raw: str, lock: threading.Lock) -> None:
+        try:
+            model = self.sessions.get_model(chat_id)
+            polished, used_ai = polish_memory(self.cfg, raw, model)
+            try:
+                append_session_memory(self.cfg, chat_id, polished)
+            except ValueError as exc:
+                self.sender.send(chat_id, f"未保存：{exc}")
+                return
+            except OSError:
+                LOG.exception("写入会话记忆失败")
+                self.sender.send(chat_id, "写入会话记忆失败，已记录日志。")
+                return
+            prefix = ("已写入当前会话记忆（AI 润色）："
+                      if used_ai else "AI 润色失败，已写入原文：")
+            self.sender.send(chat_id, prefix + "\n\n" + polished)
+        except Exception:
+            LOG.exception("处理 /remember 失败")
+            self.sender.send(chat_id, "处理记忆时发生错误，已记录日志。")
+        finally:
+            lock.release()
+
+    # -- 启动 --------------------------------------------------------------
+    def start(self) -> None:
+        for thread in self.workers:
+            thread.start()
+
+        handler = (
+            lark.EventDispatcherHandler.builder("", "", self.cfg.lark_log_level)
+            .register_p2_im_message_receive_v1(self.on_message)
+            .build()
+        )
+        handler._do_without_validation = _make_safe_dispatch(
+            handler._do_without_validation
+        )
+        self._ws = lark.ws.Client(
+            self.cfg.app_id,
+            self.cfg.app_secret,
+            log_level=self.cfg.lark_log_level,
+            event_handler=handler,
+            domain=self.cfg.domain,
+            auto_reconnect=True,
+        )
+        LOG.info("正在连接飞书长连接网关…")
+        self._ws.start()
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+def _mask(value: str) -> str:
+    if len(value) <= 8:
+        return "***"
+    return value[:6] + "..." + value[-2:]
+
+
+def setup_logging(level: int, log_dir: Path) -> None:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        log_dir.chmod(0o700)
+    except OSError:
+        pass
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s [%(threadName)s] %(message)s"
+    )
+    root = logging.getLogger()
+    root.setLevel(level)
+    root.handlers.clear()
+
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_dir / "bot.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+
+    root.addHandler(file_handler)
+    root.addHandler(console_handler)
+
+
+def print_check(cfg: Config) -> None:
+    allowed = len(cfg.allowed_open_ids)
+    allow_desc = f"{allowed} 个" + ("（为空=允许所有能给机器人发消息的人）" if not allowed else "")
+    print("配置检查通过：")
+    print(f"  App ID          : {_mask(cfg.app_id)}")
+    print(f"  域名            : {cfg.domain}")
+    print(f"  claude          : {cfg.claude_bin}")
+    print(f"  工作目录        : {cfg.workdir}")
+    print(f"  额外可访问目录  : {[str(p) for p in cfg.add_dirs] or '(无，仅工作目录)'}")
+    print(f"  只读记忆目录    : {[str(p) for p in cfg.read_dirs] or '(无)'}")
+    print(f"  受限模式        : {cfg.restricted}")
+    print(f"  保护自身目录    : {cfg.protect_self}"
+          + (f"（deny Read/Edit: {BASE_DIR}）" if cfg.protect_self else ""))
+    print(f"  对话记忆        : {cfg.session_memory}（{cfg.session_file}）")
+    print(f"  全局规则记忆    : {cfg.memory_enabled}"
+          f"（{cfg.memory_file}，上限 {cfg.memory_max_chars} 字符）")
+    print(f"  会话记忆目录    : {SESSION_MEMORY_DIR}")
+    print(f"  权限模式        : {cfg.permission_mode or '(默认)'}")
+    print(f"  工具            : {cfg.tools or '(默认)'}")
+    print(f"  超时            : {cfg.claude_timeout}s")
+    print(f"  并发 worker     : {cfg.workers}")
+    print(f"  用户白名单      : {allow_desc}")
+    auth_keys = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+                 "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+    auth_desc = ", ".join(
+        f"{key}={'set' if os.environ.get(key) else 'missing'}" for key in auth_keys
+    )
+    print(f"  Claude 认证env  : {auth_desc}")
+    print(f"  Claude 模型env  : {os.environ.get('ANTHROPIC_MODEL') or '(未设置，使用 claude 自身配置)'}")
+    print(f"  claude 登录状态 : {probe_claude_auth(cfg)}")
+    print("  claude 命令     : "
+          + " ".join(shlex.quote(part) for part in build_claude_cmd(cfg))
+          + "  # prompt 通过 stdin 传入")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="飞书长连接 Claude 机器人")
+    parser.add_argument("--check", action="store_true",
+                        help="只检查配置并打印生效参数，不连接飞书")
+    args = parser.parse_args(argv)
+
+    try:
+        load_env(ENV_FILE)
+        cfg = Config.from_env()
+        cfg.prepare_paths()
+    except ConfigError as exc:
+        print("配置错误：", file=sys.stderr)
+        for line in str(exc).splitlines():
+            print(f"  - {line}", file=sys.stderr)
+        print(f"\n请编辑 {ENV_FILE}（参考 .env.example）", file=sys.stderr)
+        return 2
+
+    os.umask(0o077)
+    setup_logging(cfg.log_level, cfg.log_dir)
+
+    if args.check:
+        print_check(cfg)
+        return 0
+
+    LOG.info(
+        "启动：domain=%s workdir=%s add_dirs=%s restricted=%s tools=%s workers=%d "
+        "allowlist=%d session_memory=%s long_memory=%s permission_mode=%s",
+        cfg.domain, cfg.workdir, [str(p) for p in cfg.add_dirs],
+        cfg.restricted, cfg.tools, cfg.workers, len(cfg.allowed_open_ids),
+        cfg.session_memory, cfg.memory_enabled, cfg.permission_mode,
+    )
+    if not cfg.allowed_open_ids:
+        LOG.warning("ALLOWED_OPEN_IDS 为空：任何能给机器人发消息的人都能触发 claude")
+    if not cfg.restricted:
+        LOG.warning("CLAUDE_RESTRICTED=false：目录隔离已关闭，请自行承担风险")
+    if cfg.protect_self and not cfg.restricted:
+        LOG.warning("CLAUDE_PROTECT_SELF 仅在受限模式下生效；当前未启用")
+
+    auth_status = probe_claude_auth(cfg)
+    LOG.info("claude 登录状态：%s", auth_status)
+    if "loggedIn=False" in auth_status:
+        LOG.warning(
+            "claude 显示未登录：请在有认证变量的 shell 里执行 ./capture-claude-env.sh，"
+            "或执行 claude auth login / claude setup-token，否则任务会失败"
+        )
+
+    bot = Bot(cfg)
+
+    def _on_signal(signum, _frame):
+        LOG.info("收到信号 %s，退出", signum)
+        bot.stop.set()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        bot.start()
+    except SystemExit:
+        raise
+    except Exception:
+        LOG.exception("机器人启动失败")
+        LOG.error(
+            "请检查：1) App ID/Secret 是否正确；"
+            "2) 开发者后台“事件与回调”是否选择“使用长连接接收事件”；"
+            "3) 应用版本是否已发布。"
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

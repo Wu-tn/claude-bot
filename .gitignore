@@ -1,0 +1,9 @@
+.env
+.env.tmp.*
+logs/
+run/
+workspace/
+__pycache__/
+*.pyc
+*.log
+*.pid
