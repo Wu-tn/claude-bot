@@ -223,7 +223,7 @@ tail -f logs/bot.log
 
 - `CLAUDE_STREAM_PROGRESS=true` 时，claude 使用 `--output-format stream-json --verbose`；bot 逐行解析 `assistant/tool_use` 和最终 `result` 事件。
 - `CLAUDE_CARD_PROGRESS=true` 时，收到任务先发一张 interactive 卡片，执行中每 2.5 秒最多 PATCH 一次，显示耗时、当前工具和最近轨迹；完成/超时/失败会更新颜色和状态。
-- 卡片只放摘要，完整结果仍以文本消息发送；工具参数会截断，避免把长命令/敏感内容放进群卡片。
+- 卡片只放状态/耗时/步数/工具轨迹，**不放最终结果预览**；完整结果用文本消息发送，避免重复。工具参数会截断，避免把长命令/敏感内容放进群卡片。
 - 卡片创建失败会回退到文本回执；PATCH 失败只写日志，最终文本仍会发送。PATCH 复用机器人自己发出的消息，通常只需要 `im:message:send_as_bot`；若实际返回 403，补权限或把 `CLAUDE_CARD_PROGRESS=false` 回退到文本。
 - 流式卡片只解决“进度可见”，**不改变** `CLAUDE_TIMEOUT`；长任务仍应后台化或调大超时。
 - `CLAUDE_STREAM_PROGRESS=false` 时恢复普通 JSON/text 输出，卡片只显示开始和最终状态。

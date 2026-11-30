@@ -1023,7 +1023,7 @@ def build_status_card(status: str, template: str, elapsed: float,
             "**最近轨迹**\n" + "\n".join(f"- {step[:160]}" for step in recent[-4:])
         ))
     if detail:
-        elements.append(_card_text("**结果预览**\n" + detail[:600]))
+        elements.append(_card_text("**说明**\n" + detail[:600]))
     return {
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
@@ -1794,7 +1794,8 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
             else:
                 status = "success"
             if reporter is not None:
-                reporter.finish(status, result.output)
+                detail = "" if status == "success" else "任务未正常完成，详见下方消息。"
+                reporter.finish(status, detail)
 
             output = result.output
             if result.resume_fallback:
