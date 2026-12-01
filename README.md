@@ -204,13 +204,14 @@ tail -f logs/bot.log
 - 支持文本和飞书富文本 `post`（含公式/LaTeX 文本）；图片/文件暂不支持。
 - 公式输入：用飞书公式编辑器/富文本发送，bot 会提取 `post` 里的 `text`、`a`、`at`、`code_block`、`md` 等元素，把 LaTeX 原样交给 Claude。bot 的回复是纯文本，飞书不会渲染 LaTeX；需要渲染要另做富文本/卡片。
 - 长输出按 `MAX_REPLY_CHARS` 分段，最多 `MAX_REPLY_CHUNKS` 条，超出截断。
-- `CLAUDE_TIMEOUT` 超时会终止整个进程组（SIGTERM，10 秒后 SIGKILL）。
+- 软超时 `CLAUDE_SOFT_TIMEOUT`（默认 1800s）只更新卡片提醒“仍在运行，可 /stop”，**不杀任务**；硬超时 `CLAUDE_TIMEOUT`（默认 7200s）才终止 Claude 编排进程。硬超时或手动 `/stop` 后，Claude 启动的后台训练/容器可能仍在运行，请用日志、`nvidia-smi`、`docker ps` 确认。
 - **工作目录按 chat 绑定**：严格模式下未绑定的 chat 发普通任务会被拒绝，回复“需要管理员先指定工作目录”+ `chat_id`；群聊共享一个绑定，单聊每人独立。`/dir`、`/help`、`/whoami` 仍然可用。
 - **私聊仅管理员**：`CLAUDE_P2P_ADMIN_ONLY=true` 时，非管理员在单聊里只能发 `/whoami`（`/id`），其他消息（包括 `/help`、`/dir`、普通任务）都会被拒绝；群聊不受影响。
 
 ### 常用命令
 
 - `/help`：查看全部 bot 命令
+- `/stop`：打断当前 chat 正在执行的 Claude 任务；没有进行中的任务时提示“当前没有进行中的对话。”
 - `/whoami`：查看 `open_id` 和当前 `chat_id`
 - `/dir`：查看当前工作目录绑定；管理员用 `/dir <路径>` 绑定，`/dir reset` 解绑
 - `/new`：重置当前 Claude 会话（保留目录、会话记忆、模型）
@@ -225,7 +226,7 @@ tail -f logs/bot.log
 - `CLAUDE_CARD_PROGRESS=true` 时，收到任务先发一张 interactive 卡片，执行中每 2.5 秒最多 PATCH 一次，显示耗时、当前工具和最近轨迹；完成/超时/失败会更新颜色和状态。
 - 卡片只放状态/耗时/步数/工具轨迹，**不放最终结果预览**；完整结果用文本消息发送，避免重复。工具参数会截断，避免把长命令/敏感内容放进群卡片。
 - 卡片创建失败会回退到文本回执；PATCH 失败只写日志，最终文本仍会发送。PATCH 复用机器人自己发出的消息，通常只需要 `im:message:send_as_bot`；若实际返回 403，补权限或把 `CLAUDE_CARD_PROGRESS=false` 回退到文本。
-- 流式卡片只解决“进度可见”，**不改变** `CLAUDE_TIMEOUT`；长任务仍应后台化或调大超时。
+- 流式卡片只解决“进度可见”；30 分钟是软提醒（不杀），硬上限默认 2 小时。长任务建议后台化，或按需调整 `CLAUDE_SOFT_TIMEOUT` / `CLAUDE_TIMEOUT`（设为 0 可关闭对应限制）。`/stop` 只打断 Claude 编排，不会自动停止已经 detached 的训练/容器。
 - `CLAUDE_STREAM_PROGRESS=false` 时恢复普通 JSON/text 输出，卡片只显示开始和最终状态。
 
 ### 记忆与续聊
@@ -255,7 +256,10 @@ tail -f logs/bot.log
 | `/dir` 绑定失败 | 路径必须是已存在的绝对路径、在 `/data` 下，不能是 `/data` 根或 `claude-bot` 目录 |
 | `/dir` 提示 static 锁定 | 该 chat 在 `run/chat-dirs.json` 里静态配置；改文件后重启 bot |
 | `/dir` 提示任务运行中 | 等当前任务结束再切换目录 |
-| 卡在“处理中…”很久 | 看 `logs/bot.log` 的 `claude 开始/结束`；调大 `CLAUDE_TIMEOUT`；检查 claude 登录状态 |
+| 卡在“处理中…”很久 | 看 `logs/bot.log` 的 `claude 开始/结束`；30 分钟只是软提醒，发 `/stop` 可中断；硬上限 `CLAUDE_TIMEOUT` 默认 2h |
+| `/stop` 回复“当前没有进行中的对话” | 当前 chat 没有正在跑的 Claude 任务；排队中的任务不会因此取消 |
+| 硬超时提示“后台可能仍在运行” | 这是预期：bot 只停止 Claude 编排；用 `docker ps` / `nvidia-smi` / 日志确认训练或容器 |
+| 软超时卡片一直显示“仍在运行” | 正常，未杀进程；任务完成或 `/stop` 后会更新 |
 | 状态卡片一直停在“排队中/处理中” | 看 `logs/bot.log` 是否有 `更新卡片失败`；确认 PATCH 权限；可把 `CLAUDE_CARD_PROGRESS=false` 回退文本 |
 | 流式输出异常/没有最终结果 | 检查 claude 版本是否支持 `--output-format stream-json --verbose`；可临时 `CLAUDE_STREAM_PROGRESS=false` |
 | 机器人记不住前文 | 确认 `CLAUDE_SESSION_MEMORY=true`；是否发过 `/new`；日志里看 `resume=<id>` 是否出现 |

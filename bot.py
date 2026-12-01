@@ -60,6 +60,7 @@ HELP_TEXT = """claude-bot 命令：
 /dir <路径>           管理员：给当前 chat 绑定工作目录
 /dir reset            管理员：解绑当前 chat 的工作目录
 /new                  重置当前 Claude 会话（保留目录/会话记忆/模型）
+/stop                 打断当前 chat 正在执行的任务
 /session              查看当前 session ID 和手动恢复命令
 /remember <内容>      添加当前会话记忆（会先 AI 润色）
 /memory               查看当前会话记忆
@@ -259,6 +260,7 @@ class Config:
     read_dirs: tuple[Path, ...]
     claude_bin: str
     claude_timeout: int
+    soft_timeout: int
     restricted: bool
     protect_self: bool
     permission_mode: str
@@ -338,7 +340,8 @@ class Config:
                 read_dirs.append(path)
 
         claude_bin = _resolve_claude_bin(errors)
-        claude_timeout = _env_int("CLAUDE_TIMEOUT", 1800, minimum=30, maximum=86400)
+        claude_timeout = _env_int("CLAUDE_TIMEOUT", 7200, minimum=0, maximum=604800)
+        soft_timeout = _env_int("CLAUDE_SOFT_TIMEOUT", 1800, minimum=0, maximum=604800)
         restricted = _env_bool("CLAUDE_RESTRICTED", True)
         protect_self = _env_bool("CLAUDE_PROTECT_SELF", True)
         if protect_self and restricted and workdir.is_relative_to(BASE_DIR):
@@ -404,6 +407,7 @@ class Config:
             read_dirs=tuple(read_dirs),
             claude_bin=claude_bin,
             claude_timeout=claude_timeout,
+            soft_timeout=soft_timeout,
             restricted=restricted,
             protect_self=protect_self,
             permission_mode=permission_mode,
@@ -1154,6 +1158,7 @@ class ProgressReporter:
         self._recent: list[str] = []
         self._steps = 0
         self._disabled = not card_message_id
+        self._finished = False
 
     @property
     def step_count(self) -> int:
@@ -1163,7 +1168,7 @@ class ProgressReporter:
         self._patch("⏳ 正在处理中…", "blue", force=True)
 
     def on_event(self, event: dict) -> None:
-        if self._disabled or event.get("type") != "assistant":
+        if self._disabled or self._finished or event.get("type") != "assistant":
             return
         message = event.get("message") or {}
         content = message.get("content")
@@ -1183,12 +1188,25 @@ class ProgressReporter:
         if changed:
             self._patch("⏳ 正在处理中…", "blue")
 
+    def soft_timeout(self, seconds: int) -> None:
+        if self._disabled or self._finished:
+            return
+        minutes = max(1, seconds // 60)
+        self._patch(
+            f"⏱️ 仍在运行（已超 {minutes} 分钟），发送 /stop 可中断",
+            "orange", force=True,
+        )
+
     def finish(self, status: str, detail: str = "") -> None:
-        template = "green" if status == "success" else "red"
+        self._finished = True
+        template = "green" if status == "success" else (
+            "orange" if status == "stopped" else "red"
+        )
         label = {
             "success": "✅ 已完成",
-            "timeout": "⏱️ 执行超时",
+            "timeout": "⏱️ 已达最大运行时间",
             "error": "❌ 执行失败",
+            "stopped": "⏹️ 已停止",
         }.get(status, status)
         if self._steps:
             label += f" · {self._steps} 步"
@@ -1207,6 +1225,85 @@ class ProgressReporter:
         )
         if self._sender.patch_card(self._card_id, card):
             self._last_update = now
+
+
+class RunControl:
+    """单个 chat 当前任务的停止控制。"""
+
+    def __init__(self, chat_id: str) -> None:
+        self.chat_id = chat_id
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    @property
+    def stopped(self) -> bool:
+        return self.stop_event.is_set()
+
+    def attach(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._proc = proc
+            if self.stop_event.is_set():
+                self._kill_locked(proc)
+
+    def detach(self) -> None:
+        with self._lock:
+            self._proc = None
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self._lock:
+            if self._proc is not None:
+                self._kill_locked(self._proc)
+
+    @staticmethod
+    def _kill_locked(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+
+        def force() -> None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+        timer = threading.Timer(10, force)
+        timer.daemon = True
+        timer.start()
+
+
+class RunRegistry:
+    """chat_id -> 当前 RunControl。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._runs: dict[str, RunControl] = {}
+
+    def register(self, control: RunControl) -> None:
+        with self._lock:
+            self._runs[control.chat_id] = control
+
+    def unregister(self, control: RunControl) -> None:
+        with self._lock:
+            if self._runs.get(control.chat_id) is control:
+                self._runs.pop(control.chat_id, None)
+
+    def stop(self, chat_id: str) -> bool:
+        with self._lock:
+            control = self._runs.get(chat_id)
+        if control is None:
+            return False
+        control.stop()
+        return True
+
+    def is_running(self, chat_id: str) -> bool:
+        with self._lock:
+            return chat_id in self._runs
 
 
 # ---------------------------------------------------------------------------
@@ -1459,6 +1556,7 @@ class RunResult:
     elapsed: float
     returncode: int | None
     resume_fallback: bool = False
+    stopped: bool = False
 
 
 def _parse_claude_json(stdout: str) -> tuple[str, str | None]:
@@ -1489,7 +1587,10 @@ def _run_claude_stream(cfg: Config, prompt: str,
                        model: str | None = None,
                        session_memory: str = "",
                        workspace: ChatWorkspace | None = None,
-                       progress: ProgressReporter | None = None) -> RunResult:
+                       progress: ProgressReporter | None = None,
+                       control: RunControl | None = None) -> RunResult:
+    if control is not None and control.stopped:
+        return RunResult("已停止当前任务。", None, False, 0.0, None, stopped=True)
     cmd = build_claude_cmd(cfg, resume_session_id, model, workspace)
     effective_prompt = compose_prompt(cfg, prompt, session_memory)
     child_env = _child_env()
@@ -1518,6 +1619,9 @@ def _run_claude_stream(cfg: Config, prompt: str,
         return RunResult(
             f"找不到 claude 可执行文件：{cfg.claude_bin}", None, False, 0.0, None
         )
+
+    if control is not None:
+        control.attach(proc)
 
     stderr_lines: deque[str] = deque(maxlen=200)
 
@@ -1553,9 +1657,28 @@ def _run_claude_stream(cfg: Config, prompt: str,
         timer.daemon = True
         timer.start()
 
-    watchdog = threading.Timer(cfg.claude_timeout, on_timeout)
-    watchdog.daemon = True
-    watchdog.start()
+    watchdog = None
+    if cfg.claude_timeout > 0:
+        watchdog = threading.Timer(cfg.claude_timeout, on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+
+    soft_timer = None
+    if (cfg.soft_timeout and (cfg.claude_timeout == 0
+                              or cfg.soft_timeout < cfg.claude_timeout)):
+        def on_soft_timeout() -> None:
+            if timed_out.is_set():
+                return
+            if control is not None and control.stopped:
+                return
+            if progress is not None:
+                progress.soft_timeout(cfg.soft_timeout)
+            else:
+                LOG.info("claude 已运行超过软超时 %ss（未中断）", cfg.soft_timeout)
+
+        soft_timer = threading.Timer(cfg.soft_timeout, on_soft_timeout)
+        soft_timer.daemon = True
+        soft_timer.start()
 
     try:
         if proc.stdin is not None:
@@ -1609,7 +1732,10 @@ def _run_claude_stream(cfg: Config, prompt: str,
     except Exception:
         LOG.exception("读取 claude stream-json 失败")
     finally:
-        watchdog.cancel()
+        if watchdog is not None:
+            watchdog.cancel()
+        if soft_timer is not None:
+            soft_timer.cancel()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -1618,6 +1744,8 @@ def _run_claude_stream(cfg: Config, prompt: str,
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        if control is not None:
+            control.detach()
         stderr_thread.join(timeout=5)
 
     elapsed = time.monotonic() - started
@@ -1626,8 +1754,19 @@ def _run_claude_stream(cfg: Config, prompt: str,
     if not out and assistant_texts:
         out = assistant_texts[-1].strip()
 
+    if control is not None and control.stopped:
+        return RunResult(
+            "已停止当前任务。由它启动的后台训练/容器可能仍在运行，"
+            "请用日志、nvidia-smi 或 docker ps 确认。",
+            None, False, elapsed, proc.returncode, stopped=True,
+        )
+
     if timed_out.is_set():
-        message = f"⏱️ 执行超时（>{cfg.claude_timeout}s），进程已终止。"
+        message = (
+            f"⏱️ Claude 编排已达到最大运行时间（{cfg.claude_timeout}s），"
+            "已停止等待。\n"
+            "由它启动的后台训练/容器可能仍在运行，请用日志、nvidia-smi 或 docker ps 确认。"
+        )
         if out:
             message += "\n\n超时前输出：\n" + out[-2000:]
         return RunResult(message, None, True, elapsed, proc.returncode)
@@ -1638,7 +1777,7 @@ def _run_claude_stream(cfg: Config, prompt: str,
         fallback = run_claude(
             cfg, prompt, None, model=model,
             session_memory=session_memory, workspace=workspace,
-            progress=progress,
+            progress=progress, control=control,
         )
         fallback.resume_fallback = True
         return fallback
@@ -1658,12 +1797,15 @@ def run_claude(cfg: Config, prompt: str,
                model: str | None = None,
                session_memory: str = "",
                workspace: ChatWorkspace | None = None,
-               progress: ProgressReporter | None = None) -> RunResult:
+               progress: ProgressReporter | None = None,
+               control: RunControl | None = None) -> RunResult:
     if cfg.stream_progress:
         return _run_claude_stream(
             cfg, prompt, resume_session_id, model,
-            session_memory, workspace, progress,
+            session_memory, workspace, progress, control,
         )
+    if control is not None and control.stopped:
+        return RunResult("已停止当前任务。", None, False, 0.0, None, stopped=True)
     cmd = build_claude_cmd(cfg, resume_session_id, model, workspace)
     effective_prompt = compose_prompt(cfg, prompt, session_memory)
     child_env = _child_env()
@@ -1693,21 +1835,56 @@ def run_claude(cfg: Config, prompt: str,
             f"找不到 claude 可执行文件：{cfg.claude_bin}", None, False, 0.0, None
         )
 
+    if control is not None:
+        control.attach(proc)
+
+    soft_timer = None
+    if (cfg.soft_timeout and (cfg.claude_timeout == 0
+                              or cfg.soft_timeout < cfg.claude_timeout)):
+        def on_soft_timeout() -> None:
+            if control is not None and control.stopped:
+                return
+            if progress is not None:
+                progress.soft_timeout(cfg.soft_timeout)
+            else:
+                LOG.info("claude 已运行超过软超时 %ss（未中断）", cfg.soft_timeout)
+
+        soft_timer = threading.Timer(cfg.soft_timeout, on_soft_timeout)
+        soft_timer.daemon = True
+        soft_timer.start()
+
     try:
         stdout, stderr = proc.communicate(
-            input=effective_prompt, timeout=cfg.claude_timeout
+            input=effective_prompt,
+            timeout=cfg.claude_timeout if cfg.claude_timeout > 0 else None,
         )
         timed_out = False
     except subprocess.TimeoutExpired:
         stdout, stderr = _terminate_and_collect(proc)
         timed_out = True
+    finally:
+        if soft_timer is not None:
+            soft_timer.cancel()
+        if control is not None:
+            control.detach()
 
     elapsed = time.monotonic() - started
     out = (stdout or "").strip()
     err = (stderr or "").strip()
 
+    if control is not None and control.stopped:
+        return RunResult(
+            "已停止当前任务。由它启动的后台训练/容器可能仍在运行，"
+            "请用日志、nvidia-smi 或 docker ps 确认。",
+            None, False, elapsed, proc.returncode, stopped=True,
+        )
+
     if timed_out:
-        message = f"⏱️ 执行超时（>{cfg.claude_timeout}s），进程已终止。"
+        message = (
+            f"⏱️ Claude 编排已达到最大运行时间（{cfg.claude_timeout}s），"
+            "已停止等待。\n"
+            "由它启动的后台训练/容器可能仍在运行，请用日志、nvidia-smi 或 docker ps 确认。"
+        )
         if out:
             message += "\n\n超时前输出：\n" + out[-2000:]
         return RunResult(message, None, True, elapsed, proc.returncode)
@@ -1718,7 +1895,7 @@ def run_claude(cfg: Config, prompt: str,
         fallback = run_claude(
             cfg, prompt, None, model=model,
             session_memory=session_memory, workspace=workspace,
-            progress=progress,
+            progress=progress, control=control,
         )
         fallback.resume_fallback = True
         return fallback
@@ -1749,7 +1926,7 @@ def _unbound_message(chat_id: str) -> str:
 
 def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
                  sessions: SessionStore, chat_locks: ChatLocks,
-                 bindings: BindingStore) -> None:
+                 bindings: BindingStore, runs: RunRegistry) -> None:
     with chat_locks.get(task.chat_id):
         reporter = None
         if cfg.card_progress and task.card_message_id:
@@ -1771,11 +1948,14 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
                  task.message_id, task.sender_id, task.chat_id,
                  workspace.workdir, workspace.source, resume_id or "-",
                  model or "-", len(session_memory), len(task.prompt), task.prompt[:80])
+
+        control = RunControl(task.chat_id)
+        runs.register(control)
         try:
             result = run_claude(
                 cfg, task.prompt, resume_id,
                 model=model, session_memory=session_memory, workspace=workspace,
-                progress=reporter,
+                progress=reporter, control=control,
             )
 
             if result.resume_fallback:
@@ -1783,18 +1963,27 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
             if cfg.session_memory and result.session_id and not result.timed_out:
                 sessions.set(task.chat_id, result.session_id)
 
-            LOG.info("claude 结束 msg=%s elapsed=%.1fs timeout=%s rc=%s session=%s fallback=%s out_len=%d",
-                     task.message_id, result.elapsed, result.timed_out, result.returncode,
-                     result.session_id or "-", result.resume_fallback, len(result.output))
+            LOG.info("claude 结束 msg=%s elapsed=%.1fs timeout=%s stopped=%s rc=%s session=%s fallback=%s out_len=%d",
+                     task.message_id, result.elapsed, result.timed_out, result.stopped,
+                     result.returncode, result.session_id or "-",
+                     result.resume_fallback, len(result.output))
 
-            if result.timed_out:
+            if result.stopped:
+                status = "stopped"
+            elif result.timed_out:
                 status = "timeout"
             elif result.returncode not in (0, None):
                 status = "error"
             else:
                 status = "success"
+
             if reporter is not None:
-                detail = "" if status == "success" else "任务未正常完成，详见下方消息。"
+                detail = {
+                    "success": "",
+                    "stopped": "任务已停止；后台训练/容器可能仍在运行，详见下方消息。",
+                    "timeout": "已达到最大运行时间；后台任务可能仍在运行，详见下方消息。",
+                    "error": "任务未正常完成，详见下方消息。",
+                }[status]
                 reporter.finish(status, detail)
 
             output = result.output
@@ -1805,18 +1994,22 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
             if reporter is not None:
                 reporter.finish("error", "处理任务时发生内部错误")
             raise
+        finally:
+            runs.unregister(control)
+            control.detach()
 
 
 def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
                 stop: threading.Event, sessions: SessionStore,
-                chat_locks: ChatLocks, bindings: BindingStore) -> None:
+                chat_locks: ChatLocks, bindings: BindingStore,
+                runs: RunRegistry) -> None:
     while not stop.is_set():
         try:
             task = tasks.get(timeout=0.5)
         except queue.Empty:
             continue
         try:
-            _handle_task(cfg, task, sender, sessions, chat_locks, bindings)
+            _handle_task(cfg, task, sender, sessions, chat_locks, bindings, runs)
         except Exception:
             LOG.exception("处理任务异常 msg=%s", task.message_id)
             sender.send(task.chat_id, "处理时发生内部错误，已记录日志。")
@@ -1837,6 +2030,7 @@ class Bot:
         self.sessions = SessionStore(cfg.session_file)
         self.chat_locks = ChatLocks()
         self.memory_locks = ChatLocks()
+        self.runs = RunRegistry()
         self.bindings = BindingStore(
             cfg.static_bindings_file, cfg.dynamic_bindings_file
         )
@@ -1856,7 +2050,7 @@ class Bot:
             threading.Thread(
                 target=worker_loop,
                 args=(cfg, self.tasks, self.sender, self.stop,
-                      self.sessions, self.chat_locks, self.bindings),
+                      self.sessions, self.chat_locks, self.bindings, self.runs),
                 name=f"claude-worker-{i + 1}",
                 daemon=True,
             )
@@ -1959,6 +2153,13 @@ class Bot:
 
         if command == "/help":
             self.sender.send(msg.chat_id, HELP_TEXT)
+            return
+
+        if command == "/stop":
+            if self.runs.stop(msg.chat_id):
+                self.sender.send(msg.chat_id, "正在停止当前任务…")
+            else:
+                self.sender.send(msg.chat_id, "当前没有进行中的对话。")
             return
 
         if command == "/dir":
@@ -2290,7 +2491,10 @@ def print_check(cfg: Config) -> None:
     print(f"  会话记忆目录    : {SESSION_MEMORY_DIR}")
     print(f"  权限模式        : {cfg.permission_mode or '(默认)'}")
     print(f"  工具            : {cfg.tools or '(默认)'}")
-    print(f"  超时            : {cfg.claude_timeout}s")
+    print(f"  硬超时          : {cfg.claude_timeout}s" +
+          ("（0=不杀，只靠 /stop）" if cfg.claude_timeout == 0 else ""))
+    print(f"  软超时提醒      : {cfg.soft_timeout}s" +
+          ("（0=关闭）" if cfg.soft_timeout == 0 else "（只提醒，不杀）"))
     print(f"  并发 worker     : {cfg.workers}")
     print(f"  用户白名单      : {allow_desc}")
     print(f"  管理员白名单    : {len(cfg.admin_open_ids)} 个")
