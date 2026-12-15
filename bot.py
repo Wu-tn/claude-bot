@@ -16,7 +16,6 @@ import json
 import logging
 import logging.handlers
 import os
-import queue
 import re
 import shlex
 import shutil
@@ -373,7 +372,7 @@ class Config:
             errors.append(f"CLAUDE_EXTRA_ARGS 引号不匹配：{exc}")
             extra_args = ()
 
-        workers = _env_int("WORKERS", 1, minimum=1, maximum=8)
+        workers = _env_int("WORKERS", 4, minimum=1, maximum=32)
         max_queue = _env_int("MAX_QUEUE", 8, minimum=1, maximum=100)
         dedup_ttl = _env_int("DEDUP_TTL", 3600, minimum=60, maximum=86400)
         max_reply_chars = _env_int("MAX_REPLY_CHARS", 8000, minimum=500, maximum=30000)
@@ -491,6 +490,98 @@ class Task:
     prompt: str
     created_at: float
     card_message_id: str | None = None
+
+
+class ChatQueueFull(Exception):
+    """单个 chat 的等待队列已满。"""
+
+
+class ChatTaskQueue:
+    """按 chat_id 隔离的任务队列与公平调度器。
+
+    - 每个 chat 拥有独立的 FIFO 队列（上限 max_per_chat），互不挤占额度。
+    - 同一 chat 同一时刻最多只有一个任务处于运行中；其他 worker 只会领取其他
+      就绪 chat 的任务，彻底消除跨会话队头阻塞。
+    - 多个 chat 就绪时按轮询顺序公平分配 worker。
+    """
+
+    def __init__(self, max_per_chat: int) -> None:
+        self._max_per_chat = max_per_chat
+        self._cond = threading.Condition()
+        self._queues: dict[str, deque[Task]] = {}
+        self._running: set[str] = set()
+        self._ready: deque[str] = deque()
+        self._ready_set: set[str] = set()
+
+    def is_full(self, chat_id: str) -> bool:
+        with self._cond:
+            q = self._queues.get(chat_id)
+            return q is not None and len(q) >= self._max_per_chat
+
+    def chat_backlog(self, chat_id: str) -> tuple[int, int]:
+        """返回 (当前 chat 前方任务数, 全局运行中的 chat 数)。"""
+        with self._cond:
+            q = self._queues.get(chat_id)
+            queued = len(q) if q is not None else 0
+            ahead = (1 if chat_id in self._running else 0) + queued
+            return ahead, len(self._running)
+
+    def put_nowait(self, task: Task) -> int:
+        with self._cond:
+            chat_id = task.chat_id
+            q = self._queues.get(chat_id)
+            if q is not None and len(q) >= self._max_per_chat:
+                raise ChatQueueFull(chat_id)
+            if q is None:
+                q = deque()
+                self._queues[chat_id] = q
+            ahead = (1 if chat_id in self._running else 0) + len(q)
+            q.append(task)
+            if chat_id not in self._running and chat_id not in self._ready_set:
+                self._ready.append(chat_id)
+                self._ready_set.add(chat_id)
+                self._cond.notify()
+            return ahead
+
+    def get(self, timeout: float | None = None,
+            stop: threading.Event | None = None) -> Task | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while True:
+                if stop is not None and stop.is_set():
+                    return None
+                while self._ready:
+                    chat_id = self._ready.popleft()
+                    self._ready_set.discard(chat_id)
+                    q = self._queues.get(chat_id)
+                    if q:
+                        task = q.popleft()
+                        self._running.add(chat_id)
+                        return task
+                    self._queues.pop(chat_id, None)
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._cond.wait(timeout=remaining)
+
+    def task_done(self, chat_id: str) -> None:
+        with self._cond:
+            self._running.discard(chat_id)
+            q = self._queues.get(chat_id)
+            if q:
+                if chat_id not in self._ready_set:
+                    self._ready.append(chat_id)
+                    self._ready_set.add(chat_id)
+                    self._cond.notify()
+            else:
+                self._queues.pop(chat_id, None)
+
+    def notify_all(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
 
 
 class Dedup:
@@ -1999,14 +2090,13 @@ def _handle_task(cfg: Config, task: Task, sender: FeishuSender,
             control.detach()
 
 
-def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
+def worker_loop(cfg: Config, tasks: ChatTaskQueue, sender: FeishuSender,
                 stop: threading.Event, sessions: SessionStore,
                 chat_locks: ChatLocks, bindings: BindingStore,
                 runs: RunRegistry) -> None:
     while not stop.is_set():
-        try:
-            task = tasks.get(timeout=0.5)
-        except queue.Empty:
+        task = tasks.get(timeout=0.5, stop=stop)
+        if task is None:
             continue
         try:
             _handle_task(cfg, task, sender, sessions, chat_locks, bindings, runs)
@@ -2014,7 +2104,7 @@ def worker_loop(cfg: Config, tasks: queue.Queue[Task], sender: FeishuSender,
             LOG.exception("处理任务异常 msg=%s", task.message_id)
             sender.send(task.chat_id, "处理时发生内部错误，已记录日志。")
         finally:
-            tasks.task_done()
+            tasks.task_done(task.chat_id)
 
 
 # ---------------------------------------------------------------------------
@@ -2025,7 +2115,7 @@ class Bot:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.dedup = Dedup(cfg.dedup_ttl)
-        self.tasks: queue.Queue[Task] = queue.Queue(maxsize=cfg.max_queue)
+        self.tasks = ChatTaskQueue(max_per_chat=cfg.max_queue)
         self.stop = threading.Event()
         self.sessions = SessionStore(cfg.session_file)
         self.chat_locks = ChatLocks()
@@ -2349,13 +2439,22 @@ class Bot:
             self.sender.send(msg.chat_id, _unbound_message(msg.chat_id))
             return
 
-        if self.tasks.full():
-            self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
+        if self.tasks.is_full(msg.chat_id):
+            self.sender.send(msg.chat_id, "当前会话任务队列已满，请稍后再试。")
             return
 
+        ahead_in_chat, running_total = self.tasks.chat_backlog(msg.chat_id)
         card_message_id = None
         if self.cfg.card_progress:
-            queue_card = build_status_card("⏳ 已收到，排队中…", "blue", 0.0)
+            if ahead_in_chat > 0:
+                init_status = f"⏳ 已收到，本会话排队中（前方 {ahead_in_chat} 个任务）…"
+            elif running_total >= self.cfg.workers:
+                init_status = (
+                    f"⏳ 已收到，等待空闲 worker（当前 {running_total} 个会话并行中）…"
+                )
+            else:
+                init_status = "⏳ 已收到，准备处理…"
+            queue_card = build_status_card(init_status, "blue", 0.0)
             card_message_id = self.sender.create_card(msg.chat_id, queue_card)
 
         task = Task(
@@ -2367,23 +2466,29 @@ class Bot:
             card_message_id=card_message_id,
         )
         try:
-            self.tasks.put_nowait(task)
-        except queue.Full:
+            ahead_in_chat = self.tasks.put_nowait(task)
+        except ChatQueueFull:
             if card_message_id:
                 self.sender.patch_card(
                     card_message_id,
-                    build_status_card("❌ 队列已满", "red", 0.0,
+                    build_status_card("❌ 本会话队列已满", "red", 0.0,
                                       detail="请稍后再试"),
                 )
             else:
-                self.sender.send(msg.chat_id, "当前任务队列已满，请稍后再试。")
+                self.sender.send(msg.chat_id, "当前会话任务队列已满，请稍后再试。")
             return
 
-        LOG.info("收到消息 msg=%s sender=%s chat=%s chat_type=%s len=%d preview=%r",
+        LOG.info("收到消息 msg=%s sender=%s chat=%s chat_type=%s ahead=%d len=%d preview=%r",
                  message_id, sender_id, msg.chat_id, msg.chat_type,
-                 len(text), text[:80])
+                 ahead_in_chat, len(text), text[:80])
         if card_message_id is None:
-            self.sender.send(msg.chat_id, self.cfg.ack_text)
+            if ahead_in_chat > 0:
+                self.sender.send(
+                    msg.chat_id,
+                    f"{self.cfg.ack_text}（本会话前方还有 {ahead_in_chat} 个任务排队）",
+                )
+            else:
+                self.sender.send(msg.chat_id, self.cfg.ack_text)
 
     # -- /remember 异步润色 ------------------------------------------------
     def _handle_remember(self, chat_id: str, raw: str, lock: threading.Lock) -> None:
@@ -2495,7 +2600,8 @@ def print_check(cfg: Config) -> None:
           ("（0=不杀，只靠 /stop）" if cfg.claude_timeout == 0 else ""))
     print(f"  软超时提醒      : {cfg.soft_timeout}s" +
           ("（0=关闭）" if cfg.soft_timeout == 0 else "（只提醒，不杀）"))
-    print(f"  并发 worker     : {cfg.workers}")
+    print(f"  并发 worker     : {cfg.workers}（不同 chat 并行上限）")
+    print(f"  单会话队列上限  : {cfg.max_queue}")
     print(f"  用户白名单      : {allow_desc}")
     print(f"  管理员白名单    : {len(cfg.admin_open_ids)} 个")
     print(f"  私聊仅管理员    : {cfg.p2p_admin_only}")
@@ -2548,13 +2654,15 @@ def main(argv: list[str] | None = None) -> int:
 
     LOG.info(
         "启动：domain=%s workdir=%s add_dirs=%s restricted=%s tools=%s workers=%d "
-        "allowlist=%d session_memory=%s long_memory=%s permission_mode=%s "
+        "max_queue=%d allowlist=%d session_memory=%s long_memory=%s permission_mode=%s "
         "require_binding=%s admins=%d",
         cfg.domain, cfg.workdir, [str(p) for p in cfg.add_dirs],
-        cfg.restricted, cfg.tools, cfg.workers, len(cfg.allowed_open_ids),
-        cfg.session_memory, cfg.memory_enabled, cfg.permission_mode,
-        cfg.require_chat_binding, len(cfg.admin_open_ids),
+        cfg.restricted, cfg.tools, cfg.workers, cfg.max_queue,
+        len(cfg.allowed_open_ids), cfg.session_memory, cfg.memory_enabled,
+        cfg.permission_mode, cfg.require_chat_binding, len(cfg.admin_open_ids),
     )
+    if cfg.workers == 1:
+        LOG.warning("WORKERS=1：所有会话最多同时运行 1 个任务；如需多群并行请调大 WORKERS")
     if not cfg.allowed_open_ids:
         LOG.warning("ALLOWED_OPEN_IDS 为空：任何能给机器人发消息的人都能触发 claude")
     if not cfg.restricted:
@@ -2575,6 +2683,7 @@ def main(argv: list[str] | None = None) -> int:
     def _on_signal(signum, _frame):
         LOG.info("收到信号 %s，退出", signum)
         bot.stop.set()
+        bot.tasks.notify_all()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _on_signal)
